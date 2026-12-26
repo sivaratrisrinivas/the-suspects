@@ -44,7 +44,7 @@ A suspect never writes free text. The model can only return JSON `{line_ids, rep
 
 ## Future AGI tracing and evals
 
-`src/tracing.py` wraps Future AGI tracing through `fi-instrumentation-otel`. It stays a no-op until `FI_API_KEY` and `FI_SECRET_KEY` are set, and records each `suspect.ask` and warrant.
+`src/tracing.py` wraps Future AGI tracing through `fi-instrumentation-otel`. It stays a no-op until `FI_API_KEY` and `FI_SECRET_KEY` are set, and records each `suspect.ask` and warrant. For self-hosted Future AGI, also set `FI_BASE_URL` (e.g. `http://localhost:8000`) and `FI_TRACES_URL` (e.g. `http://localhost:4318`) with an experiment project named `the-suspects`.
 
 `scripts/run_fi_evals.py` scores the recorded 20-question run (`openai/gpt-oss-safeguard-20b`) with code checks and Future AGI local metrics through `fi.evals.evaluate(engine="local")`. Full results are in `docs/eval-results.json`.
 

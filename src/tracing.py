@@ -32,6 +32,7 @@ class TracingManager:
         self.project_name = os.environ.get("FI_PROJECT_NAME", "the-suspects").strip()
         self.enabled = bool(self.api_key and self.secret_key)
         self._tracer: Any = None
+        self._provider: Any = None
         if self.enabled:
             self._init_future_agi()
 
@@ -41,12 +42,13 @@ class TracingManager:
             from fi_instrumentation import register  # type: ignore
             from opentelemetry import trace  # type: ignore
 
-            register(
-                project_name=self.project_name,
-                api_key=self.api_key,
-                secret_key=self.secret_key,
-            )
-            self._tracer = trace.get_tracer("the-suspects")
+            # fi-instrumentation-otel 1.5.x reads FI_API_KEY / FI_SECRET_KEY from
+            # the environment and does not accept them as register() kwargs.
+            # It also leaves the global provider unset by default, so take the
+            # tracer from the provider register() returns.
+            provider = register(project_name=self.project_name)
+            self._provider = provider
+            self._tracer = provider.get_tracer("the-suspects")
         except Exception:
             # Keep server healthy even if optional SDK isn't installed yet.
             self._tracer = None
