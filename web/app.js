@@ -13,6 +13,7 @@
     rookieBusy: false,
     rookieError: "",
     notes: {}, // `${caseId}|${suspect}|${lineId}` -> {status, note, label}
+    expanded: new Set(), // folded long log lines the player opened
   };
 
   const el = {
@@ -146,6 +147,22 @@
   }
 
 
+
+  // Long log lines / stack traces fold to their first meaningful line.
+  function logMessage(message, key) {
+    const text = String(message ?? "");
+    const parts = text.split(" | ").map((x) => x.trim()).filter(Boolean);
+    let head = parts[0] || text;
+    if (/^(info|warn|error|debug|trace):/i.test(head) && parts.length > 1) head = parts[1];
+    const long = parts.length > 1 || text.length > 140;
+    if (!long) {
+      return `<span class="log-msg">${escapeHtml(text)}</span>`;
+    }
+    const open = state.expanded.has(key);
+    const shown = open ? text : head;
+    return `<span class="log-msg"><span class="log-text ${open ? "open" : "folded"}">${escapeHtml(shown)}</span><button type="button" class="fold-btn" data-fold="${escapeHtml(key)}" aria-expanded="${open}">${open ? "Fold" : "Show full line"}</button></span>`;
+  }
+
   // Plain-English note: shown only when the server says the faithfulness check passed.
   function noteKey(suspect, lineId) {
     return `${state.caseId}|${suspect}|${lineId}`;
@@ -216,7 +233,7 @@
 
     if (!turns.length && !state.loading) {
       parts.push(
-        `<div class="tape-empty">Tap a question above, or ask in plain words. Suspects only answer with real log lines.</div>`
+        ""
       );
     }
 
@@ -233,7 +250,7 @@
             <div class="log-row">
               <span class="log-id">${escapeHtml(ln.line_id)}</span>
               <span class="log-time">${escapeHtml(ln.time)}</span>
-              <span class="log-msg">${escapeHtml(ln.message)}</span>
+              ${logMessage(ln.message, `${state.caseId}|tape|${ln.line_id}`)}
               <button type="button" class="pin-btn ${isPinned ? "pinned" : ""}" data-pin="${escapeHtml(ln.line_id)}">
                 ${isPinned ? "Pinned" : "Pin"}
               </button>
@@ -274,7 +291,7 @@
             <span class="log-time">${escapeHtml(ln.time)}</span>
             <span class="board-svc">${escapeHtml(ln.container_name)}</span>
             <span class="log-id">${escapeHtml(ln.line_id)}</span>
-            <span class="log-msg">${escapeHtml(ln.message)}</span>
+            ${logMessage(ln.message, `${state.caseId}|board|${ln.line_id}`)}
             <button type="button" class="pin-btn" data-unpin="${escapeHtml(ln.line_id)}">Remove</button>
             ${explainBlock(ln.container_name, ln.line_id)}
           </div>
@@ -302,7 +319,7 @@
       el.warrantPaper.innerHTML = `
         <div class="warrant-top">
           <div>
-            <div class="eyebrow">WARRANT VERDICT · ${escapeHtml(c.label.toUpperCase())}</div>
+            <div class="slip-label">${escapeHtml(c.label)}</div>
             <h2 class="sheet-title">${w.correct ? "Right suspect." : "Wrong suspect."}</h2>
           </div>
           <div class="stamp ${w.correct ? "ok" : ""}">${w.correct ? "CAUGHT" : "MISSED"}</div>
@@ -322,9 +339,15 @@
         </div>
 
         ${
-          w.root_cause_excerpt
+          w.reveal_story
+            ? `<p class="reveal-story">${escapeHtml(w.reveal_story)}</p>`
+            : ""
+        }
+
+        ${
+          w.root_cause_excerpt && w.root_cause_excerpt !== "None"
             ? `<div>
-                <div class="eyebrow" style="margin-bottom:6px">SMOKING-GUN LOG LINE</div>
+                <div class="slip-label">Guilty log line</div>
                 <div class="root-box">${escapeHtml(w.root_cause_excerpt)}</div>
               </div>`
             : ""
@@ -363,14 +386,14 @@
     el.warrantPaper.innerHTML = `
       <div class="warrant-top">
         <div>
-          <div class="eyebrow">ARREST WARRANT · ${escapeHtml(c.label.toUpperCase())}</div>
+          <div class="slip-label">${escapeHtml(c.label)}</div>
           <h2 class="sheet-title">Name the culprit</h2>
         </div>
         <button type="button" class="key-ghost" id="btnWarrantBack">← Board</button>
       </div>
 
       <div>
-        <div class="eyebrow" style="margin-bottom:8px">1. PICK SUSPECT (MUST HAVE PINNED EVIDENCE)</div>
+        <div class="slip-label">Suspect</div>
         <div class="culprit-grid">
           ${eligible
             .map(
@@ -382,7 +405,7 @@
       </div>
 
       <div>
-        <div class="eyebrow" style="margin-bottom:8px">2. ATTACH EXHIBITS</div>
+        <div class="slip-label">Exhibits</div>
         <div class="exhibit-list">
           ${pins
             .map((ln) => {
@@ -399,7 +422,7 @@
       </div>
 
       <div class="warrant-actions">
-        <span class="foot-hint">Signing reveals the real culprit and fault time.</span>
+        <span class="foot-hint"></span>
         <button type="button" class="key-red" id="btnStampWarrant" ${!state.selectedCulprit ? "disabled" : ""}>
           Stamp Warrant
         </button>
@@ -536,6 +559,17 @@
   });
 
   document.addEventListener("click", (e) => {
+    const fold = e.target.closest("[data-fold]");
+    if (fold) {
+      const key = fold.dataset.fold;
+      if (state.expanded.has(key)) state.expanded.delete(key);
+      else state.expanded.add(key);
+      renderTape();
+      if (state.view === "board") renderBoard();
+      if (state.view === "rookie") renderRookie();
+      if (state.view === "warrant") renderWarrant();
+      return;
+    }
     const ex = e.target.closest("[data-explain]");
     if (ex) explainLine(ex.dataset.explainSuspect, ex.dataset.explain);
   });
@@ -603,7 +637,7 @@
     const kept = new Set(pins || []);
     return (lines || [])
       .map(
-        (ln) => '\n          <div class="log-row ' + (kept.has(ln.line_id) ? "kept" : "") + '">\n            <span class="log-id">' + escapeHtml(ln.line_id) + '</span>\n            <span class="log-time">' + escapeHtml(ln.time) + '</span>\n            <span class="log-msg">' + escapeHtml(ln.message) + '</span>\n            ' + (kept.has(ln.line_id) ? '<span class="kept-tag">kept</span>' : "") + explainBlock(ln.container_name, ln.line_id) + '\n          </div>'
+        (ln) => '\n          <div class="log-row ' + (kept.has(ln.line_id) ? "kept" : "") + '">\n            <span class="log-id">' + escapeHtml(ln.line_id) + '</span>\n            <span class="log-time">' + escapeHtml(ln.time) + '</span>\n            ' + logMessage(ln.message, state.caseId + "|rookie|" + ln.line_id) + '\n            ' + (kept.has(ln.line_id) ? '<span class="kept-tag">kept</span>' : "") + explainBlock(ln.container_name, ln.line_id) + '\n          </div>'
       )
       .join("");
   }
@@ -627,7 +661,7 @@
     el.rookieBudget.textContent = used + "/10";
 
     if (!r) {
-      el.rookieBody.innerHTML = '<p class="rookie-intro">The Rookie gets the same briefing you do. It asks the same suspects, 10 questions max. It can propose a warrant. Only you can sign it.</p>';
+      el.rookieBody.innerHTML = '<p class="rookie-intro">Same briefing as you. 10 questions max. It proposes a warrant. Only you can sign.</p>';
       return;
     }
 

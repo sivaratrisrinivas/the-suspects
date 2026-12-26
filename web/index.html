@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>The Suspects</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23141517'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%23c8301e'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -73,8 +73,7 @@
         <div class="sheet-wrap">
           <div class="sheet-head">
             <div>
-              <div class="eyebrow">EVIDENCE BOARD · CHRONOLOGICAL</div>
-              <h2 class="sheet-title" id="boardTitle">Pinned log lines</h2>
+                  <h2 class="sheet-title" id="boardTitle">Pinned log lines</h2>
             </div>
             <button class="key-ghost" id="btnBackToRoom">← Interrogate</button>
           </div>
@@ -94,7 +93,6 @@
         <div class="sheet-wrap">
           <div class="sheet-head">
             <div>
-              <div class="eyebrow">THE ROOKIE · RIVAL DETECTIVE</div>
               <h2 class="sheet-title">Watch the Rookie work</h2>
             </div>
             <div class="rookie-budget" id="rookieBudget">0/10</div>
@@ -110,7 +108,7 @@
           <div class="rookie-error" id="rookieError" hidden></div>
 
           <div id="rookieBody">
-            <p class="rookie-intro">The Rookie gets the same briefing you do. It asks the same suspects, 10 questions max. It can propose a warrant. Only you can sign it.</p>
+            <p class="rookie-intro">Same briefing as you. 10 questions max. It proposes a warrant. Only you can sign.</p>
           </div>
         </div>
       </section>
@@ -125,10 +123,6 @@
 
     <footer class="desk-footer">
       <span>Logs: <a href="https://github.com/phamquiluan/RCAEval" target="_blank" rel="noopener">phamquiluan/RCAEval</a> (MIT)</span>
-      <span class="sep">·</span>
-      <span>Read-only</span>
-      <span class="sep">·</span>
-      <span>Suspects quote DuckDB only</span>
     </footer>
   </div>
 

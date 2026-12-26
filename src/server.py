@@ -256,6 +256,46 @@ def sorted_pins(state: CasePlayerState) -> list[dict[str, Any]]:
     ]
 
 
+# Post-warrant reveal notes. Hand-written, 2-3 plain sentences, faithful to the
+# RCAEval RE3 fault and the guilty log line. Sent ONLY inside the warrant response.
+REVEAL_STORIES: dict[str, str] = {
+    'case-01': 'cartservice did it. Someone tried to add 10000000000 items to one cart, like stuffing a whole warehouse through a letterbox, so cartservice choked: "Can\'t access cart storage. System.OverflowException: Value was either too large or too small for an Int32." But the front end only wrote "request error", so the jam showed up one desk away from the culprit.',
+    'case-02': 'carts did it. It kept writing "Request method \'POST\' not supported", like a shop door that only opens one way, so new items could not get in. But queue-master wrote the most warnings, so counting noise points at the wrong desk.',
+    'case-03': 'front-end did it. It logged "POST /cart 500" when shoppers tried to add to a cart, like a front door that jams while the back room shouts. But queue-master wrote far more error lines, so the loudest service was not the guilty one.',
+}
+
+
+def guilty_line_excerpt(case: "CaseLog", secret: dict[str, Any]) -> str:
+    """Guilty log line for the post-warrant reveal.
+
+    Uses root_cause.txt when the case ships one. Case 01 has none, so fall back to
+    the culprit's own OverflowException line in DuckDB (never the string "None").
+    """
+    raw = secret.get("root_cause")
+    if raw:
+        return clean_root_cause_text(str(raw))
+    culprit = str(secret.get("culprit", ""))
+    try:
+        row = case.con.execute(
+            """
+            SELECT message FROM logs
+            WHERE container_name = ? AND message LIKE '%OverflowException%'
+            ORDER BY timestamp LIMIT 1
+            """,
+            [culprit],
+        ).fetchone()
+    except Exception:
+        row = None
+    if not row or not row[0]:
+        return ""
+    text = clip(str(row[0]), 360)
+    # Prefer the error detail over the logger prefix.
+    marker = "Error status code"
+    if marker in text:
+        text = text[text.index(marker):]
+    return text
+
+
 def clean_root_cause_text(raw: str) -> str:
     """Extract clean human-readable log excerpt from root_cause.txt without raw host/folder noise."""
     s = (raw or "").strip()
@@ -627,7 +667,8 @@ def sign_warrant(
         "correct": correct,
         "culprit": culprit,
         "inject_time": hhmmss(inject_ts),
-        "root_cause_excerpt": clean_root_cause_text(str(secret.get("root_cause", ""))),
+        "root_cause_excerpt": guilty_line_excerpt(case, secret),
+        "reveal_story": REVEAL_STORIES.get(case_id, ""),
         "questions_asked": state.questions_asked,
         "elapsed_seconds": elapsed_sec,
         "naive_baseline": {
