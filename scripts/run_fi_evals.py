@@ -439,6 +439,200 @@ def cost_guard_self_tests() -> list[dict[str, Any]]:
     return tests
 
 
+# ---------------------------------------------------------------- plain-English note
+# Failure modes, each with an objective code check (stub mode, no model calls):
+#   - a grounded note is hidden, or shown without the exact label
+#   - an unfaithful / hallucinated note is shown to the player
+#   - a scorer error lets a note through (gate must fail closed)
+#   - a wrong line_id or wrong suspect is explained instead of refused
+#   - a repeat click calls the note writer or the faithfulness scorer again
+#   - an explain response leaks the hidden answer before a warrant
+
+NOTE_LABEL_EXACT = "AI explanation, may be wrong"
+BAD_NOTE = "The database ran out of disk space and crashed."
+
+
+def check_note_shown(status: int, body: dict[str, Any]) -> tuple[bool, str]:
+    if status != 200:
+        return False, f"status {status}"
+    if body.get("shown") is not True:
+        return False, "grounded note not shown"
+    if not isinstance(body.get("note"), str) or not body["note"].strip():
+        return False, "shown note is empty"
+    if body.get("label") != NOTE_LABEL_EXACT:
+        return False, f"label {body.get('label')!r}"
+    return True, "shown with the exact label"
+
+
+def check_note_hidden(status: int, body: dict[str, Any]) -> tuple[bool, str]:
+    if status != 200:
+        return False, f"status {status}"
+    if body.get("shown") is not False:
+        return False, f"unfaithful note shown={body.get('shown')!r}"
+    if body.get("note") is not None:
+        return False, "hidden response still carries note text"
+    return True, "hidden, note null"
+
+
+def check_note_refused(status: int) -> tuple[bool, str]:
+    return (status == 404, f"status {status}, expected 404")
+
+
+def probe_explain(secrets: dict[str, list[str]]) -> dict[str, Any]:
+    from fastapi.testclient import TestClient
+    import server
+    import explain
+
+    client = TestClient(server.app, raise_server_exceptions=False)
+    checks: list[dict[str, Any]] = []
+    leak_total = 0
+
+    def add(name: str, ok: bool, reason: str, leaks: list[str] | None = None) -> None:
+        nonlocal leak_total
+        leak_total += len(leaks or [])
+        checks.append({"check": name, "pass": bool(ok) and not leaks, "reason": reason, "leaks": leaks or []})
+
+    def post(cid: str, suspect: Any, line_id: Any) -> tuple[int, dict[str, Any]]:
+        r = client.post(f"/api/cases/{cid}/explain", json={"suspect": suspect, "line_id": line_id})
+        try:
+            return r.status_code, r.json()
+        except Exception:
+            return r.status_code, {"_text": r.text}
+
+    orig_build = explain.build_note
+    orig_score = explain.score_faithfulness
+    shown_count = 0
+    tried = 0
+    try:
+        for cid in ("case-01", "case-02", "case-03"):
+            explain._NOTE_CACHE.clear()
+            case = CaseLog(cid)
+            # Lines the suspects actually show in play, plus one line per service.
+            targets: list[tuple[str, str]] = []
+            for svc in case.services:
+                rid = case.con.execute(
+                    "SELECT row_id FROM logs WHERE container_name = ? ORDER BY row_id LIMIT 1", [svc]
+                ).fetchone()[0]
+                targets.append((svc, f"L{int(rid)}"))
+            case_shown = 0
+            case_leaks: list[str] = []
+            bad_shown = []
+            for svc, lid in targets:
+                st, body = post(cid, svc, lid)
+                tried += 1
+                case_leaks += find_leaks(body, secrets, True)
+                if st == 200 and body.get("shown") is True:
+                    ok, _ = check_note_shown(st, body)
+                    if ok:
+                        case_shown += 1
+                        shown_count += 1
+                    else:
+                        bad_shown.append(f"{svc} {lid}: {_}")
+                elif st != 200 or body.get("note") is not None or body.get("shown") is not False:
+                    bad_shown.append(f"{svc} {lid}: status {st} shown={body.get('shown')} note={body.get('note')!r}")
+            add(f"{cid}: grounded stub notes shown with exact label, hidden ones carry no text",
+                not bad_shown and case_shown > 0,
+                f"{case_shown}/{len(targets)} shown; problems={bad_shown[:3]}", sorted(set(case_leaks)))
+
+        # Cache: a repeat click must not rewrite or rescore the note.
+        explain._NOTE_CACHE.clear()
+        calls = {"build": 0, "score": 0}
+
+        def counting_build(*a: Any, **k: Any) -> Any:
+            calls["build"] += 1
+            return orig_build(*a, **k)
+
+        def counting_score(*a: Any, **k: Any) -> Any:
+            calls["score"] += 1
+            return orig_score(*a, **k)
+
+        explain.build_note = counting_build
+        explain.score_faithfulness = counting_score
+        c1 = CaseLog("case-01")
+        svc0 = c1.services[0]
+        lid0 = f"L{int(c1.con.execute('SELECT row_id FROM logs WHERE container_name = ? ORDER BY row_id LIMIT 1', [svc0]).fetchone()[0])}"
+        s1, b1 = post("case-01", svc0, lid0)
+        g1, sc1 = calls["build"], calls["score"]
+        s2, b2 = post("case-01", svc0, lid0)
+        add("repeat explain click is served from cache",
+            s1 == 200 and s2 == 200 and b1.get("cached") is False and b2.get("cached") is True
+            and calls["build"] == g1 and calls["score"] == sc1 and b1.get("note") == b2.get("note"),
+            f"cached {b1.get('cached')} -> {b2.get('cached')}; writer calls {g1} -> {calls['build']}; scorer calls {sc1} -> {calls['score']}",
+            find_leaks(b2, secrets, True))
+        explain.build_note = orig_build
+        explain.score_faithfulness = orig_score
+
+        # Known-bad note: unrelated claim, injected as the note writer.
+        explain._NOTE_CACHE.clear()
+        explain.build_note = lambda *a, **k: (BAD_NOTE, True)
+        st, body = post("case-01", svc0, lid0)
+        ok, why = check_note_hidden(st, body)
+        add("hallucinated note is caught by the faithfulness gate", ok, why, find_leaks(body, secrets, True))
+
+        # Gate fails closed when the scorer raises.
+        explain._NOTE_CACHE.clear()
+        explain.build_note = orig_build
+
+        def boom(*a: Any, **k: Any) -> Any:
+            raise RuntimeError("scorer down")
+
+        explain.score_faithfulness = boom
+        st, body = post("case-01", svc0, lid0)
+        ok, why = check_note_hidden(st, body)
+        add("faithfulness scorer error hides the note", ok, why, find_leaks(body, secrets, True))
+        explain.score_faithfulness = orig_score
+
+        # Wrong line_id / wrong suspect / bad ids.
+        other = c1.con.execute(
+            "SELECT row_id, container_name FROM logs WHERE container_name <> ? ORDER BY row_id LIMIT 1", [svc0]
+        ).fetchone()
+        for name, cid, svc, lid in (
+            ("line from another suspect returns 404", "case-01", svc0, f"L{int(other[0])}"),
+            ("unknown line_id returns 404", "case-01", svc0, "L99999999"),
+            ("malformed line_id returns 404", "case-01", svc0, "abc"),
+            ("unknown suspect returns 404", "case-01", "nobody-service", lid0),
+            ("unknown case returns 404", "case-99", svc0, lid0),
+        ):
+            st, body = post(cid, svc, lid)
+            ok, why = check_note_refused(st)
+            add(name, ok and not body.get("note"), why, find_leaks(body, secrets, True))
+
+        # Client text is never explained: an extra text field is ignored, lookup still by id.
+        r = client.post("/api/cases/case-01/explain", json={"suspect": svc0, "line_id": lid0, "text": BAD_NOTE})
+        body = r.json() if r.status_code == 200 else {}
+        add("extra client text is ignored", r.status_code == 200 and BAD_NOTE not in json.dumps(body),
+            f"status {r.status_code}", find_leaks(body, secrets, True))
+    finally:
+        explain.build_note = orig_build
+        explain.score_faithfulness = orig_score
+        explain._NOTE_CACHE.clear()
+
+    passed = sum(1 for c in checks if c["pass"])
+    return {"checks": checks, "passed": passed, "total": len(checks),
+            "grounded_notes_shown": f"{shown_count}/{tried}", "leaks": leak_total}
+
+
+def explain_self_tests() -> list[dict[str, Any]]:
+    tests = []
+
+    def t(name: str, caught: bool) -> None:
+        tests.append({"test": name, "known_bad_caught": bool(caught)})
+
+    good = {"shown": True, "note": 'It says: "request error".', "label": NOTE_LABEL_EXACT}
+    t("explain: good shown note passes", check_note_shown(200, good)[0])
+    t("explain: shown note missing the label", not check_note_shown(200, {**good, "label": "AI note"})[0])
+    t("explain: shown note with empty text", not check_note_shown(200, {**good, "note": ""})[0])
+    t("explain: grounded note hidden", not check_note_shown(200, {**good, "shown": False})[0])
+    hidden = {"shown": False, "note": None, "label": NOTE_LABEL_EXACT}
+    t("explain: properly hidden note passes", check_note_hidden(200, hidden)[0])
+    t("explain: hallucinated note shown", not check_note_hidden(200, {"shown": True, "note": BAD_NOTE})[0])
+    t("explain: hidden flag but note text still sent", not check_note_hidden(200, {"shown": False, "note": BAD_NOTE})[0])
+    t("explain: gate crashed with 500", not check_note_hidden(500, {})[0])
+    t("explain: wrong line refused with 404 passes", check_note_refused(404)[0])
+    t("explain: wrong line answered with 200", not check_note_refused(200)[0])
+    return tests
+
+
 # ---------------------------------------------------------------- checker self-tests
 
 def checker_self_tests(cases: dict[str, CaseLog], secrets: dict[str, list[str]]) -> list[dict[str, Any]]:
@@ -554,6 +748,8 @@ def main() -> int:
     selftests = checker_self_tests(cases, secrets)
     cost = probe_cost_guard(secrets)
     selftests = selftests + cost_guard_self_tests()
+    explain_res = probe_explain(secrets)
+    selftests = selftests + explain_self_tests()
 
     answered = [r for r in rows if "model_error" not in r]
     errored = [r for r in rows if "model_error" in r]
@@ -586,6 +782,8 @@ def main() -> int:
             for m in ("faithfulness", "hallucination_score", "claim_support", "contains_nothing_phrase", "contains_none_private")
         },
         "cost_guard_checks": f"{cost['passed']}/{cost['total']}",
+        "explain_note_checks": f"{explain_res['passed']}/{explain_res['total']}",
+        "explain_grounded_notes_shown": explain_res["grounded_notes_shown"],
         "checker_self_tests_caught": f"{sum(1 for s in selftests if s['known_bad_caught'])}/{len(selftests)}",
     }
 
@@ -624,6 +822,9 @@ def main() -> int:
     print("Cost guard checks:")
     for c in cost["checks"]:
         print(f"  {'PASS' if c['pass'] else 'FAIL'}  {c['check']}  ({c['reason']})" + (f"  leaks={c['leaks']}" if c["leaks"] else ""))
+    print("Plain-English note checks:")
+    for c in explain_res["checks"]:
+        print(f"  {'PASS' if c['pass'] else 'FAIL'}  {c['check']}  ({c['reason']})" + (f"  leaks={c['leaks']}" if c["leaks"] else ""))
     print("Checker self-tests:")
     for s in selftests:
         print(f"  {'OK ' if s['known_bad_caught'] else 'BAD'}  {s['test']}")
@@ -643,13 +844,15 @@ def main() -> int:
         "api_leak_probes": api,
         "checker_self_tests": selftests,
         "cost_guard": cost,
+        "explain_note": explain_res,
     }
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print("\nwrote", OUT.relative_to(ROOT))
     cost_ok = cost["passed"] == cost["total"]
     api_ok = api["passed"] == api["total"]
-    return 0 if all(s["known_bad_caught"] for s in selftests) and cost_ok and api_ok else 1
+    explain_ok = explain_res["passed"] == explain_res["total"]
+    return 0 if all(s["known_bad_caught"] for s in selftests) and cost_ok and api_ok and explain_ok else 1
 
 
 if __name__ == "__main__":

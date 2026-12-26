@@ -51,6 +51,8 @@ from suspect_agent import (  # noqa: E402
 )
 from tracing import tracer  # noqa: E402
 import rookie_agent  # noqa: E402
+import explain  # noqa: E402
+from explain import NOTE_LABEL  # noqa: E402
 from rookie_agent import RookieRun  # noqa: E402
 
 WEB_MODEL = os.environ.get("SUSPECT_MODEL", "openai/gpt-oss-20b")
@@ -341,6 +343,11 @@ class AskRequest(BaseModel):
 
 class PinRequest(BaseModel):
     line_id: str = Field(..., min_length=2, max_length=24)
+
+
+class ExplainRequest(BaseModel):
+    suspect: str = Field(..., min_length=1, max_length=64)
+    line_id: str = Field(..., min_length=1, max_length=24)
 
 
 class WarrantRequest(BaseModel):
@@ -841,3 +848,69 @@ def rookie_reset(
     state.rookie = None
     state.rookie_sessions = {}
     return {"ok": True, "rookie": None}
+
+
+# ---------------------------------------------------------------- plain-English note
+# The only model-written text in the app. The line always comes from DuckDB by
+# (case, suspect, line_id); client text is never explained. The note is shown only
+# if Future AGI faithfulness passes against that exact log line.
+
+def _note_response(case_id: str, suspect: str, line_id: str, result: dict[str, Any], cached: bool) -> dict[str, Any]:
+    shown = bool(result.get("shown"))
+    return {
+        "case_id": case_id,
+        "suspect": suspect,
+        "line_id": line_id,
+        "shown": shown,
+        "note": result.get("note") if shown else None,
+        "label": NOTE_LABEL,
+        "cached": cached,
+    }
+
+
+@app.post("/api/cases/{case_id}/explain")
+def explain_line(case_id: str, body: ExplainRequest) -> dict[str, Any]:
+    case = get_case_log(case_id)
+    suspect = body.suspect.strip()
+    row_id = parse_line_id(body.line_id)
+    row = case.lookup(row_id) if row_id is not None else None
+    if suspect not in case.services or row is None or row["container_name"] != suspect:
+        raise HTTPException(status_code=404, detail="Log line not found for this suspect.")
+    line_id = row["line_id"]
+    mode = "stub" if STUB_MODE else f"live:{WEB_MODEL}"
+    key = (case_id, suspect, line_id, mode)
+
+    with tracer.span(
+        "note.explain",
+        {"case_id": case_id, "suspect": suspect, "line_id": line_id, "mode": mode},
+    ) as span:
+        hit = explain.cache_get(key)
+        if hit is not None:
+            span.attributes["cached"] = True
+            span.attributes["faithfulness_passed"] = bool(hit.get("shown"))
+            if hit.get("score") is not None:
+                span.attributes["faithfulness_score"] = float(hit["score"])
+            return _note_response(case_id, suspect, line_id, hit, True)
+
+        message = row["message"]
+        if not explain.flat(message):
+            result = {"shown": False, "note": None, "score": None}
+            explain.cache_put(key, result)
+            span.attributes["cached"] = False
+            span.attributes["faithfulness_passed"] = False
+            return _note_response(case_id, suspect, line_id, result, False)
+
+        note, cacheable = explain.build_note(message, suspect, STUB_MODE, WEB_MODEL)
+        try:
+            verdict = explain.score_faithfulness(note, message) if note else {"passed": False, "score": None}
+        except Exception:
+            verdict = {"passed": False, "score": None}
+        shown = bool(note) and verdict["passed"] is True
+        result = {"shown": shown, "note": note if shown else None, "score": verdict.get("score")}
+        if cacheable:
+            explain.cache_put(key, result)
+        span.attributes["cached"] = False
+        span.attributes["faithfulness_passed"] = shown
+        if verdict.get("score") is not None:
+            span.attributes["faithfulness_score"] = float(verdict["score"])
+    return _note_response(case_id, suspect, line_id, result, False)

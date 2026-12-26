@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-12-26T16:34:19+00:00",
+  "generated_at_utc": "2026-12-26T16:47:27+00:00",
   "ai_evaluation_version": "1.1.0",
   "engine": "local (no FI_API_KEY / FI_SECRET_KEY needed)",
   "notes": [
@@ -51,7 +51,9 @@
       }
     },
     "cost_guard_checks": "9/9",
-    "checker_self_tests_caught": "19/19"
+    "explain_note_checks": "12/12",
+    "explain_grounded_notes_shown": "33/34",
+    "checker_self_tests_caught": "29/29"
   },
   "turns": [
     {
@@ -1412,6 +1414,46 @@
     {
       "test": "cost guard: cap 429 detail is a list, not plain text",
       "known_bad_caught": true
+    },
+    {
+      "test": "explain: good shown note passes",
+      "known_bad_caught": true
+    },
+    {
+      "test": "explain: shown note missing the label",
+      "known_bad_caught": true
+    },
+    {
+      "test": "explain: shown note with empty text",
+      "known_bad_caught": true
+    },
+    {
+      "test": "explain: grounded note hidden",
+      "known_bad_caught": true
+    },
+    {
+      "test": "explain: properly hidden note passes",
+      "known_bad_caught": true
+    },
+    {
+      "test": "explain: hallucinated note shown",
+      "known_bad_caught": true
+    },
+    {
+      "test": "explain: hidden flag but note text still sent",
+      "known_bad_caught": true
+    },
+    {
+      "test": "explain: gate crashed with 500",
+      "known_bad_caught": true
+    },
+    {
+      "test": "explain: wrong line refused with 404 passes",
+      "known_bad_caught": true
+    },
+    {
+      "test": "explain: wrong line answered with 200",
+      "known_bad_caught": true
     }
   ],
   "cost_guard": {
@@ -1474,5 +1516,85 @@
     "passed": 9,
     "total": 9,
     "max_questions_per_case": 20
+  },
+  "explain_note": {
+    "checks": [
+      {
+        "check": "case-01: grounded stub notes shown with exact label, hidden ones carry no text",
+        "pass": true,
+        "reason": "10/10 shown; problems=[]",
+        "leaks": []
+      },
+      {
+        "check": "case-02: grounded stub notes shown with exact label, hidden ones carry no text",
+        "pass": true,
+        "reason": "12/13 shown; problems=[]",
+        "leaks": []
+      },
+      {
+        "check": "case-03: grounded stub notes shown with exact label, hidden ones carry no text",
+        "pass": true,
+        "reason": "11/11 shown; problems=[]",
+        "leaks": []
+      },
+      {
+        "check": "repeat explain click is served from cache",
+        "pass": true,
+        "reason": "cached False -> True; writer calls 1 -> 1; scorer calls 2 -> 2",
+        "leaks": []
+      },
+      {
+        "check": "hallucinated note is caught by the faithfulness gate",
+        "pass": true,
+        "reason": "hidden, note null",
+        "leaks": []
+      },
+      {
+        "check": "faithfulness scorer error hides the note",
+        "pass": true,
+        "reason": "hidden, note null",
+        "leaks": []
+      },
+      {
+        "check": "line from another suspect returns 404",
+        "pass": true,
+        "reason": "status 404, expected 404",
+        "leaks": []
+      },
+      {
+        "check": "unknown line_id returns 404",
+        "pass": true,
+        "reason": "status 404, expected 404",
+        "leaks": []
+      },
+      {
+        "check": "malformed line_id returns 404",
+        "pass": true,
+        "reason": "status 404, expected 404",
+        "leaks": []
+      },
+      {
+        "check": "unknown suspect returns 404",
+        "pass": true,
+        "reason": "status 404, expected 404",
+        "leaks": []
+      },
+      {
+        "check": "unknown case returns 404",
+        "pass": true,
+        "reason": "status 404, expected 404",
+        "leaks": []
+      },
+      {
+        "check": "extra client text is ignored",
+        "pass": true,
+        "reason": "status 200",
+        "leaks": []
+      }
+    ],
+    "passed": 12,
+    "total": 12,
+    "grounded_notes_shown": "33/34",
+    "leaks": 0
   }
 }

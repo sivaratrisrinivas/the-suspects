@@ -12,6 +12,7 @@
     rookie: null,
     rookieBusy: false,
     rookieError: "",
+    notes: {}, // `${caseId}|${suspect}|${lineId}` -> {status, note, label}
   };
 
   const el = {
@@ -144,6 +145,56 @@
       .join("");
   }
 
+
+  // Plain-English note: shown only when the server says the faithfulness check passed.
+  function noteKey(suspect, lineId) {
+    return `${state.caseId}|${suspect}|${lineId}`;
+  }
+
+  function explainBlock(suspect, lineId) {
+    const n = state.notes[noteKey(suspect, lineId)];
+    const attrs = `data-explain="${escapeHtml(lineId)}" data-explain-suspect="${escapeHtml(suspect)}"`;
+    if (!n) {
+      return `<div class="explain-slot"><button type="button" class="explain-btn" ${attrs}>Explain</button></div>`;
+    }
+    if (n.status === "loading") {
+      return `<div class="explain-slot"><button type="button" class="explain-btn" ${attrs} disabled>Reading…</button></div>`;
+    }
+    if (n.status === "shown") {
+      return `<div class="explain-slot"><p class="explain-note">${escapeHtml(n.note)} <span class="explain-label">${escapeHtml(n.label)}</span></p></div>`;
+    }
+    // Hidden by the faithfulness gate, or the request failed: no note text.
+    return `<div class="explain-slot"><span class="explain-none">No plain note for this line.</span></div>`;
+  }
+
+  function rerenderNotes() {
+    renderTape();
+    renderBoard();
+    renderRookie();
+  }
+
+  async function explainLine(suspect, lineId) {
+    const key = noteKey(suspect, lineId);
+    if (state.notes[key]) return;
+    const caseId = state.caseId;
+    state.notes[key] = { status: "loading" };
+    rerenderNotes();
+    try {
+      const data = await api(`/api/cases/${encodeURIComponent(caseId)}/explain`, {
+        method: "POST",
+        body: JSON.stringify({ suspect, line_id: lineId }),
+      });
+      if (data.shown === true && typeof data.note === "string" && data.note) {
+        state.notes[key] = { status: "shown", note: data.note, label: data.label || "AI explanation, may be wrong" };
+      } else {
+        state.notes[key] = { status: "hidden" };
+      }
+    } catch (err) {
+      state.notes[key] = { status: "hidden" };
+    }
+    rerenderNotes();
+  }
+
   function renderTape() {
     const svc = state.activeSuspect;
     const turns = (state.caseData?.history?.[svc] || []).slice().reverse();
@@ -186,6 +237,7 @@
               <button type="button" class="pin-btn ${isPinned ? "pinned" : ""}" data-pin="${escapeHtml(ln.line_id)}">
                 ${isPinned ? "Pinned" : "Pin"}
               </button>
+              ${explainBlock(ln.container_name || svc, ln.line_id)}
             </div>
           `;
         })
@@ -224,6 +276,7 @@
             <span class="log-id">${escapeHtml(ln.line_id)}</span>
             <span class="log-msg">${escapeHtml(ln.message)}</span>
             <button type="button" class="pin-btn" data-unpin="${escapeHtml(ln.line_id)}">Remove</button>
+            ${explainBlock(ln.container_name, ln.line_id)}
           </div>
         `
       )
@@ -482,6 +535,11 @@
     if (btn) sendQuestion(btn.dataset.starter);
   });
 
+  document.addEventListener("click", (e) => {
+    const ex = e.target.closest("[data-explain]");
+    if (ex) explainLine(ex.dataset.explainSuspect, ex.dataset.explain);
+  });
+
   el.tapeArea.addEventListener("click", (e) => {
     const pinBtn = e.target.closest("[data-pin]");
     if (pinBtn) {
@@ -545,7 +603,7 @@
     const kept = new Set(pins || []);
     return (lines || [])
       .map(
-        (ln) => '\n          <div class="log-row ' + (kept.has(ln.line_id) ? "kept" : "") + '">\n            <span class="log-id">' + escapeHtml(ln.line_id) + '</span>\n            <span class="log-time">' + escapeHtml(ln.time) + '</span>\n            <span class="log-msg">' + escapeHtml(ln.message) + '</span>\n            ' + (kept.has(ln.line_id) ? '<span class="kept-tag">kept</span>' : "") + '\n          </div>'
+        (ln) => '\n          <div class="log-row ' + (kept.has(ln.line_id) ? "kept" : "") + '">\n            <span class="log-id">' + escapeHtml(ln.line_id) + '</span>\n            <span class="log-time">' + escapeHtml(ln.time) + '</span>\n            <span class="log-msg">' + escapeHtml(ln.message) + '</span>\n            ' + (kept.has(ln.line_id) ? '<span class="kept-tag">kept</span>' : "") + explainBlock(ln.container_name, ln.line_id) + '\n          </div>'
       )
       .join("");
   }
