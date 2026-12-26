@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-12-26T16:31:14+00:00",
+  "generated_at_utc": "2026-12-26T16:34:19+00:00",
   "ai_evaluation_version": "1.1.0",
   "engine": "local (no FI_API_KEY / FI_SECRET_KEY needed)",
   "notes": [
@@ -50,7 +50,8 @@
         "total": 19
       }
     },
-    "checker_self_tests_caught": "12/12"
+    "cost_guard_checks": "9/9",
+    "checker_self_tests_caught": "19/19"
   },
   "turns": [
     {
@@ -1383,6 +1384,95 @@
     {
       "test": "clean payload passes leak check",
       "known_bad_caught": true
+    },
+    {
+      "test": "cost guard: good cache hit passes",
+      "known_bad_caught": true
+    },
+    {
+      "test": "cost guard: repeat ask not flagged cached",
+      "known_bad_caught": true
+    },
+    {
+      "test": "cost guard: repeat ask called the engine again",
+      "known_bad_caught": true
+    },
+    {
+      "test": "cost guard: cached answer differs from first",
+      "known_bad_caught": true
+    },
+    {
+      "test": "cost guard: cap returns 429 with reset message passes",
+      "known_bad_caught": true
+    },
+    {
+      "test": "cost guard: ask past the cap still answered",
+      "known_bad_caught": true
+    },
+    {
+      "test": "cost guard: cap 429 detail is a list, not plain text",
+      "known_bad_caught": true
     }
-  ]
+  ],
+  "cost_guard": {
+    "checks": [
+      {
+        "check": "repeat ask (spacing/case changed) is a cache hit",
+        "pass": true,
+        "reason": "cached, same verified answer, zero engine calls",
+        "leaks": []
+      },
+      {
+        "check": "same question from a second player is a cache hit",
+        "pass": true,
+        "reason": "cached, same verified answer, zero engine calls",
+        "leaks": []
+      },
+      {
+        "check": "same words to another suspect is not served from cache",
+        "pass": true,
+        "reason": "status 200, cached=False, engine calls +1",
+        "leaks": []
+      },
+      {
+        "check": "question 21 on one case is refused",
+        "pass": true,
+        "reason": "first 20 statuses ok=True; 429 with a plain reset message, no engine call",
+        "leaks": []
+      },
+      {
+        "check": "cap on case-01 does not block case-02",
+        "pass": true,
+        "reason": "status 200",
+        "leaks": []
+      },
+      {
+        "check": "reset gives the questions back",
+        "pass": true,
+        "reason": "status 200, questions_asked=1",
+        "leaks": []
+      },
+      {
+        "check": "question over the length cap is rejected cleanly",
+        "pass": true,
+        "reason": "status 400, detail=Question too long (399 chars). Keep it under 280 characters.",
+        "leaks": []
+      },
+      {
+        "check": "blank question is rejected cleanly",
+        "pass": true,
+        "reason": "status 400",
+        "leaks": []
+      },
+      {
+        "check": "Rookie run still works with the cache",
+        "pass": true,
+        "reason": "status 200",
+        "leaks": []
+      }
+    ],
+    "passed": 9,
+    "total": 9,
+    "max_questions_per_case": 20
+  }
 }

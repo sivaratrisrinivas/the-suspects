@@ -32,6 +32,18 @@ REPLY_KEYS = {
 
 DEFAULT_MODEL = os.environ.get("SUSPECT_MODEL", "openai/gpt-oss-safeguard-20b")
 
+
+def _bounded_output_tokens() -> int:
+    """Output token cap per model call. Env SUSPECT_MAX_TOKENS, clamped to 64..800."""
+    try:
+        n = int(os.environ.get("SUSPECT_MAX_TOKENS", "").strip() or 800)
+    except ValueError:
+        n = 800
+    return max(64, min(800, n))
+
+
+MAX_OUTPUT_TOKENS = _bounded_output_tokens()
+
 DEFAULT_VOICE = {
     "HERE_IS_MY_LOG": "It's in my log. Read it yourself.",
     "BUSINESS_AS_USUAL": "Normal work. Look.",
@@ -471,7 +483,7 @@ Rules:
             "model": self.model,
             "messages": messages,
             "temperature": 0,
-            "max_tokens": 800,
+            "max_tokens": MAX_OUTPUT_TOKENS,
         }
         if tools:
             kwargs["tools"] = self._tools_spec()

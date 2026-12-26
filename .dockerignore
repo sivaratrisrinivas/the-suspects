@@ -1,0 +1,13 @@
+.git
+.venv
+.env
+.env.*
+__pycache__
+*.pyc
+data/raw
+data/private_answers.json
+data/*.json
+data/*.txt
+docs
+screenshots
+*.log

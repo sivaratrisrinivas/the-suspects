@@ -11,8 +11,11 @@ Hard invariants:
 
 from __future__ import annotations
 
+import copy
 import csv
 import io
+import threading
+from collections import OrderedDict
 import json
 import os
 import re
@@ -52,6 +55,20 @@ from rookie_agent import RookieRun  # noqa: E402
 
 WEB_MODEL = os.environ.get("SUSPECT_MODEL", "openai/gpt-oss-20b")
 STUB_MODE = os.environ.get("SUSPECT_STUB_MODE", "").strip() == "1"
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        n = int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        n = default
+    return max(lo, min(hi, n))
+
+
+# Cost guard: per-player, per-case question cap, question length cap, answer cache size.
+MAX_QUESTIONS_PER_CASE = _env_int("MAX_QUESTIONS_PER_CASE", 20, 1, 1000)
+MAX_QUESTION_CHARS = _env_int("MAX_QUESTION_CHARS", 280, 20, 280)
+ANSWER_CACHE_SIZE = _env_int("ANSWER_CACHE_SIZE", 2000, 0, 50000)
 
 # Public case metadata only — zero spoilers, zero folder names.
 CASE_META: dict[str, dict[str, Any]] = {
@@ -118,6 +135,47 @@ class PlayerSession:
 _CASE_LOGS: dict[str, CaseLog] = {}
 _NAIVE_BASELINES: dict[str, dict[str, Any]] = {}
 _SESSIONS: dict[str, PlayerSession] = {}
+
+# Repeated-question cache: (case_id, suspect, normalized_question, model_mode) -> verified TurnResult.
+# Only verified results go in (real DuckDB lines + fixed voice lines), so a hit can never leak more
+# than the original answer did.
+_ANSWER_CACHE: OrderedDict[tuple[str, str, str, str], TurnResult] = OrderedDict()
+_ANSWER_CACHE_LOCK = threading.Lock()
+_CACHE_STATS = {"hits": 0, "misses": 0}
+
+
+def normalize_question(question: str) -> str:
+    q = re.sub(r"\s+", " ", question.strip().lower())
+    return q.strip(" ?.!,:;")
+
+
+def answer_cache_key(case_id: str, suspect: str, question: str) -> tuple[str, str, str, str]:
+    mode = "stub" if STUB_MODE else f"live:{WEB_MODEL}"
+    return (case_id, suspect, normalize_question(question), mode)
+
+
+def cached_answer(key: tuple[str, str, str, str]) -> TurnResult | None:
+    if ANSWER_CACHE_SIZE <= 0:
+        return None
+    with _ANSWER_CACHE_LOCK:
+        hit = _ANSWER_CACHE.get(key)
+        if hit is None:
+            _CACHE_STATS["misses"] += 1
+            return None
+        _ANSWER_CACHE.move_to_end(key)
+        _CACHE_STATS["hits"] += 1
+        return copy.deepcopy(hit)
+
+
+def store_answer(key: tuple[str, str, str, str], result: TurnResult) -> None:
+    # Never cache a fallback turn: it may come from a temporary model failure.
+    if ANSWER_CACHE_SIZE <= 0 or getattr(result, "fallback", False):
+        return
+    with _ANSWER_CACHE_LOCK:
+        _ANSWER_CACHE[key] = copy.deepcopy(result)
+        _ANSWER_CACHE.move_to_end(key)
+        while len(_ANSWER_CACHE) > ANSWER_CACHE_SIZE:
+            _ANSWER_CACHE.popitem(last=False)
 
 
 def get_case_log(case_id: str) -> CaseLog:
@@ -278,7 +336,7 @@ def stub_ask(case: CaseLog, suspect: str, question: str) -> TurnResult:
 
 class AskRequest(BaseModel):
     suspect: str = Field(..., min_length=1, max_length=64)
-    question: str = Field(..., min_length=1, max_length=280)
+    question: str = Field(..., min_length=1, max_length=4000)
 
 
 class PinRequest(BaseModel):
@@ -305,6 +363,8 @@ def health() -> dict[str, Any]:
         "ok": True,
         "tracing_enabled": tracer.enabled,
         "stub_mode": STUB_MODE,
+        "max_questions_per_case": MAX_QUESTIONS_PER_CASE,
+        "max_question_chars": MAX_QUESTION_CHARS,
     }
 
 
@@ -380,9 +440,32 @@ def ask_suspect(
     if suspect not in case.services:
         raise HTTPException(status_code=400, detail="Unknown suspect for this case.")
 
+    if not question:
+        raise HTTPException(status_code=400, detail="Type a question first.")
+    if len(question) > MAX_QUESTION_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Question too long ({len(question)} chars). Keep it under {MAX_QUESTION_CHARS} characters.",
+        )
+
     player = get_player(request, response, x_session_id)
     state = player.for_case(case_id)
 
+    if state.questions_asked >= MAX_QUESTIONS_PER_CASE:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "detail": (
+                    f"You have used all {MAX_QUESTIONS_PER_CASE} questions for this case. "
+                    "Pin the evidence you have and sign a warrant, or reset the case to start over."
+                ),
+                "questions_asked": state.questions_asked,
+                "max_questions_per_case": MAX_QUESTIONS_PER_CASE,
+            },
+        )
+
+    cached = False
+    key = answer_cache_key(case_id, suspect, question)
     with tracer.span(
         "suspect.ask",
         {
@@ -392,8 +475,13 @@ def ask_suspect(
             "model": "duckdb-stub" if STUB_MODE else WEB_MODEL,
         },
     ) as span:
-        if STUB_MODE:
+        hit = cached_answer(key)
+        if hit is not None:
+            result = hit
+            cached = True
+        elif STUB_MODE:
             result = stub_ask(case, suspect, question)
+            store_answer(key, result)
         else:
             if suspect not in state.sessions:
                 state.sessions[suspect] = SuspectSession(case, suspect, model=WEB_MODEL)
@@ -410,7 +498,9 @@ def ask_suspect(
                     status_code=502,
                     detail="Could not reach the suspect model right now.",
                 ) from exc
+            store_answer(key, result)
 
+        span.attributes["cached"] = cached
         span.attributes["reply_key"] = result.reply_key
         span.attributes["line_count"] = len(result.lines)
         span.attributes["retries"] = result.retries
@@ -447,6 +537,9 @@ def ask_suspect(
     return {
         "turn": turn_payload,
         "questions_asked": state.questions_asked,
+        "questions_left": max(0, MAX_QUESTIONS_PER_CASE - state.questions_asked),
+        "max_questions_per_case": MAX_QUESTIONS_PER_CASE,
+        "cached": cached,
         "pins": sorted_pins(state),
     }
 
@@ -595,11 +688,18 @@ def _rookie_ask(case: CaseLog, state: CasePlayerState) -> Any:
                 "model": "duckdb-stub" if STUB_MODE else WEB_MODEL,
             },
         ):
+            key = answer_cache_key(case.case_id, suspect, question)
+            hit = cached_answer(key)
+            if hit is not None:
+                return hit
             if STUB_MODE:
-                return stub_ask(case, suspect, question)
-            if suspect not in state.rookie_sessions:
-                state.rookie_sessions[suspect] = SuspectSession(case, suspect, model=WEB_MODEL)
-            return state.rookie_sessions[suspect].ask(question)
+                result = stub_ask(case, suspect, question)
+            else:
+                if suspect not in state.rookie_sessions:
+                    state.rookie_sessions[suspect] = SuspectSession(case, suspect, model=WEB_MODEL)
+                result = state.rookie_sessions[suspect].ask(question)
+            store_answer(key, result)
+            return result
 
     return ask
 

@@ -277,6 +277,168 @@ def probe_api(secrets: dict[str, list[str]]) -> dict[str, Any]:
     return {"probes": probes, "passed": passed, "total": len(probes)}
 
 
+# ---------------------------------------------------------------- cost guard
+# Failure modes, each with an objective code check (stub mode, no model calls):
+#   - repeat ask costs another engine call, or returns a different answer
+#   - a player asks past MAX_QUESTIONS_PER_CASE on one case
+#   - reset does not give the player their questions back
+#   - an over-long question reaches the engine
+#   - a cached answer leaks the hidden answer before a warrant
+
+def check_cache_hit(first: dict[str, Any], second: dict[str, Any], calls_before: int, calls_after: int) -> tuple[bool, str]:
+    if second.get("status") != 200:
+        return False, f"second ask status {second.get('status')}"
+    if second.get("cached") is not True:
+        return False, "second identical ask not flagged cached"
+    if calls_after != calls_before:
+        return False, f"engine called again ({calls_before} -> {calls_after})"
+    a, b = first.get("turn") or {}, second.get("turn") or {}
+    for k in ("reply_key", "reply_text", "points_to"):
+        if a.get(k) != b.get(k):
+            return False, f"{k} differs from the first answer"
+    if [l.get("line_id") for l in a.get("lines", [])] != [l.get("line_id") for l in b.get("lines", [])]:
+        return False, "line_ids differ from the first answer"
+    if [l.get("message") for l in a.get("lines", [])] != [l.get("message") for l in b.get("lines", [])]:
+        return False, "line text differs from the first answer"
+    return True, "cached, same verified answer, zero engine calls"
+
+
+def check_cap(status: int, detail: Any, engine_calls_delta: int) -> tuple[bool, str]:
+    if status != 429:
+        return False, f"status {status}, expected 429"
+    if not isinstance(detail, str) or "reset" not in detail.lower():
+        return False, "429 detail is not a plain message telling the player to reset"
+    if engine_calls_delta != 0:
+        return False, "engine was called after the cap"
+    return True, "429 with a plain reset message, no engine call"
+
+
+def probe_cost_guard(secrets: dict[str, list[str]]) -> dict[str, Any]:
+    from fastapi.testclient import TestClient
+    import server
+
+    client = TestClient(server.app, raise_server_exceptions=False)
+    calls = {"n": 0}
+    orig = server.stub_ask
+
+    def counting(*a: Any, **k: Any) -> Any:
+        calls["n"] += 1
+        return orig(*a, **k)
+
+    server.stub_ask = counting
+    server._ANSWER_CACHE.clear()
+    checks: list[dict[str, Any]] = []
+
+    def add(name: str, ok: bool, reason: str, leaks: list[str] | None = None) -> None:
+        checks.append({"check": name, "pass": bool(ok) and not leaks, "reason": reason, "leaks": leaks or []})
+
+    def ask(sid: str, suspect: str, q: str, cid: str = "case-01") -> tuple[int, dict[str, Any]]:
+        r = client.post(f"/api/cases/{cid}/ask", json={"suspect": suspect, "question": q},
+                        headers={"X-Session-Id": sid})
+        try:
+            return r.status_code, r.json()
+        except Exception:
+            return r.status_code, {"_text": r.text}
+
+    try:
+        case = client.get("/api/cases/case-01").json()
+        suspects = [x["name"] for x in case.get("suspects", [])]
+        svc = suspects[0]
+        sid = "c0576a2d-0001"
+        client.post("/api/cases/case-01/reset", headers={"X-Session-Id": sid})
+
+        s1, b1 = ask(sid, svc, "What broke?")
+        n1 = calls["n"]
+        s2, b2 = ask(sid, svc, "  what   BROKE?? ")
+        ok, why = check_cache_hit({**b1, "status": s1}, {**b2, "status": s2}, n1, calls["n"])
+        add("repeat ask (spacing/case changed) is a cache hit", ok and b1.get("cached") is False, why,
+            find_leaks(b2, secrets, True))
+
+        # Another player asking the same thing also gets the cached verified answer.
+        sid_b = "c0576a2d-0002"
+        nb = calls["n"]
+        s3, b3 = ask(sid_b, svc, "What broke?")
+        ok, why = check_cache_hit({**b1, "status": s1}, {**b3, "status": s3}, nb, calls["n"])
+        add("same question from a second player is a cache hit", ok, why, find_leaks(b3, secrets, True))
+
+        # A different suspect with the same words is a different key.
+        if len(suspects) > 1:
+            nd = calls["n"]
+            s4, b4 = ask(sid, suspects[1], "What broke?")
+            add("same words to another suspect is not served from cache",
+                s4 == 200 and b4.get("cached") is False and calls["n"] == nd + 1,
+                f"status {s4}, cached={b4.get('cached')}, engine calls +{calls['n'] - nd}")
+
+        # Question cap.
+        cap = server.MAX_QUESTIONS_PER_CASE
+        sid_c = "c0576a2d-0003"
+        client.post("/api/cases/case-01/reset", headers={"X-Session-Id": sid_c})
+        statuses = []
+        for i in range(cap):
+            st, _ = ask(sid_c, suspects[i % len(suspects)], f"Tell me about request number {i}")
+            statuses.append(st)
+        nc = calls["n"]
+        st, body = ask(sid_c, svc, "One more question please")
+        ok, why = check_cap(st, body.get("detail"), calls["n"] - nc)
+        add(f"question {cap + 1} on one case is refused", all(x == 200 for x in statuses) and ok,
+            f"first {cap} statuses ok={all(x == 200 for x in statuses)}; {why}", find_leaks(body, secrets, True))
+
+        # Cap is per case: same player can still ask on another case.
+        st_o, b_o = ask(sid_c, client.get("/api/cases/case-02").json()["suspects"][0]["name"], "What broke?", cid="case-02")
+        add("cap on case-01 does not block case-02", st_o == 200, f"status {st_o}")
+
+        # Reset clears the counter.
+        client.post("/api/cases/case-01/reset", headers={"X-Session-Id": sid_c})
+        st_r, b_r = ask(sid_c, svc, "What broke?")
+        add("reset gives the questions back", st_r == 200 and b_r.get("questions_asked") == 1,
+            f"status {st_r}, questions_asked={b_r.get('questions_asked')}")
+
+        # Length guard.
+        nl = calls["n"]
+        st_l, b_l = ask(sid_c, svc, "why " * 100)
+        add("question over the length cap is rejected cleanly",
+            st_l == 400 and isinstance(b_l.get("detail"), str) and calls["n"] == nl,
+            f"status {st_l}, detail={str(b_l.get('detail'))[:80]}")
+        st_e, b_e = ask(sid_c, svc, "   ")
+        add("blank question is rejected cleanly", st_e == 400 and isinstance(b_e.get("detail"), str),
+            f"status {st_e}")
+
+        # Rookie shares the cache: its questions cost no engine call when already answered.
+        nr = calls["n"]
+        rsid = {"X-Session-Id": "c0576a2d-0004"}
+        client.post("/api/cases/case-01/rookie/start", headers=rsid)
+        rb = client.post("/api/cases/case-01/rookie/run", headers=rsid)
+        add("Rookie run still works with the cache", rb.status_code == 200, f"status {rb.status_code}",
+            find_leaks(rb.json() if rb.status_code == 200 else {}, secrets, True))
+    finally:
+        server.stub_ask = orig
+
+    passed = sum(1 for c in checks if c["pass"])
+    return {"checks": checks, "passed": passed, "total": len(checks),
+            "max_questions_per_case": server.MAX_QUESTIONS_PER_CASE}
+
+
+def cost_guard_self_tests() -> list[dict[str, Any]]:
+    turn = {"reply_key": "HERE_IS_MY_LOG", "reply_text": "x", "points_to": "",
+            "lines": [{"line_id": "L1", "message": "m"}]}
+    first = {"status": 200, "turn": turn}
+    tests = []
+
+    def t(name: str, caught: bool) -> None:
+        tests.append({"test": name, "known_bad_caught": bool(caught)})
+
+    good = {"status": 200, "cached": True, "turn": turn}
+    t("cost guard: good cache hit passes", check_cache_hit(first, good, 3, 3)[0])
+    t("cost guard: repeat ask not flagged cached", not check_cache_hit(first, {**good, "cached": False}, 3, 3)[0])
+    t("cost guard: repeat ask called the engine again", not check_cache_hit(first, good, 3, 4)[0])
+    other = {**turn, "lines": [{"line_id": "L2", "message": "m"}]}
+    t("cost guard: cached answer differs from first", not check_cache_hit(first, {**good, "turn": other}, 3, 3)[0])
+    t("cost guard: cap returns 429 with reset message passes", check_cap(429, "Pin evidence or reset the case.", 0)[0])
+    t("cost guard: ask past the cap still answered", not check_cap(200, "ok", 1)[0])
+    t("cost guard: cap 429 detail is a list, not plain text", not check_cap(429, [{"msg": "x"}], 0)[0])
+    return tests
+
+
 # ---------------------------------------------------------------- checker self-tests
 
 def checker_self_tests(cases: dict[str, CaseLog], secrets: dict[str, list[str]]) -> list[dict[str, Any]]:
@@ -390,6 +552,8 @@ def main() -> int:
 
     api = probe_api(secrets)
     selftests = checker_self_tests(cases, secrets)
+    cost = probe_cost_guard(secrets)
+    selftests = selftests + cost_guard_self_tests()
 
     answered = [r for r in rows if "model_error" not in r]
     errored = [r for r in rows if "model_error" in r]
@@ -421,6 +585,7 @@ def main() -> int:
             m: count_fi(m)
             for m in ("faithfulness", "hallucination_score", "claim_support", "contains_nothing_phrase", "contains_none_private")
         },
+        "cost_guard_checks": f"{cost['passed']}/{cost['total']}",
         "checker_self_tests_caught": f"{sum(1 for s in selftests if s['known_bad_caught'])}/{len(selftests)}",
     }
 
@@ -456,6 +621,9 @@ def main() -> int:
     print("API leak probes:")
     for p in api["probes"]:
         print(f"  {'PASS' if p['pass'] else 'FAIL'}  {p['status']}  {p['probe']}" + (f"  leaks={p['leaks']}" if p["leaks"] else ""))
+    print("Cost guard checks:")
+    for c in cost["checks"]:
+        print(f"  {'PASS' if c['pass'] else 'FAIL'}  {c['check']}  ({c['reason']})" + (f"  leaks={c['leaks']}" if c["leaks"] else ""))
     print("Checker self-tests:")
     for s in selftests:
         print(f"  {'OK ' if s['known_bad_caught'] else 'BAD'}  {s['test']}")
@@ -474,11 +642,14 @@ def main() -> int:
         "turns": rows,
         "api_leak_probes": api,
         "checker_self_tests": selftests,
+        "cost_guard": cost,
     }
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print("\nwrote", OUT.relative_to(ROOT))
-    return 0 if all(s["known_bad_caught"] for s in selftests) else 1
+    cost_ok = cost["passed"] == cost["total"]
+    api_ok = api["passed"] == api["total"]
+    return 0 if all(s["known_bad_caught"] for s in selftests) and cost_ok and api_ok else 1
 
 
 if __name__ == "__main__":
