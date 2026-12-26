@@ -1,0 +1,68 @@
+# The Suspects
+
+An on-call training game. A shop breaks, and you question the services like suspects. Each suspect only speaks from its own logs. You pin the lines that matter and sign a warrant to accuse one.
+
+**Track 02: Engineering at enterprise scale.**
+
+**Problem:** when a system with many services breaks, on-call engineers dig through logs from every service, and the loudest service is often not the guilty one. The Suspects lets engineers practise that hunt on real recorded failures, where the answer is known and checked.
+
+## Stack
+
+Python, FastAPI, DuckDB, Groq (`openai/gpt-oss-20b` in the web UI), plain HTML/CSS/JS. Future AGI `ai-evaluation` for local evals, and `fi-instrumentation-otel` tracing hooks in `src/tracing.py`.
+
+## Setup and run
+
+Needs Python 3.11+ and a `GROQ_API_KEY`.
+
+```bash
+git clone https://github.com/sivaratrisrinivas/the-suspects.git
+cd the-suspects
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
+# Downloads 3 RCAEval RE3 cases and writes the answer key to data/private_answers.json
+python scripts/load_cases.py
+
+export GROQ_API_KEY=...
+
+# Web UI at http://127.0.0.1:8000
+uvicorn server:app --app-dir src --port 8000
+
+# Terminal game
+python scripts/play_cli.py
+
+# Local evals, no keys and no model calls
+python scripts/run_fi_evals.py
+```
+
+No Groq key? Start the web UI with `SUSPECT_STUB_MODE=1`. Suspects then answer from DuckDB with simple keyword search, still only with real log lines.
+
+## How it avoids hallucinating
+
+A suspect never writes free text. The model can only return JSON `{line_ids, reply_key, points_to}`. Code checks every `line_id`: it must exist in DuckDB, belong to that suspect's own `container_name`, and have come back from that suspect's own tool call in the same turn. `reply_key` must be one of 5 fixed replies, and `points_to` must be a real service named in a chosen line. If the JSON fails twice, the turn falls back to a safe fixed reply. Then code prints the real log lines from DuckDB. So a suspect cannot quote another service, invent a line, or confess in its own words. The answer key stays hidden until a human signs a warrant.
+
+## Future AGI tracing and evals
+
+`src/tracing.py` wraps Future AGI tracing through `fi-instrumentation-otel`. It stays a no-op until `FI_API_KEY` and `FI_SECRET_KEY` are set, and records each `suspect.ask` and warrant.
+
+`scripts/run_fi_evals.py` scores the recorded 20-question run (`openai/gpt-oss-safeguard-20b`) with code checks and Future AGI local metrics through `fi.evals.evaluate(engine="local")`. Full results are in `docs/eval-results.json`.
+
+| Check | Result |
+|---|---|
+| Answered turns passing all code checks | 19/19 |
+| Invented lines | 0 |
+| Lines from the wrong service | 0 |
+| Shown text differs from the DuckDB line | 0 |
+| Replies that are a fixed voice line | 19/19 |
+| Unanswerable questions answered "nothing in my log" | 5/5 |
+| Answerable questions with a helpful real line | 13/15 |
+| API responses leaking the answer before a warrant | 0 of 47 probes |
+| Future AGI faithfulness / hallucination_score / claim_support | 12/13 each |
+| Checker self-tests that caught a known-bad input | 12/12 |
+
+One question (Q15) got no answer: Groq rejected it with HTTP 413, request too large. Q5 fails the three Future AGI metrics even though its line is identical to the DuckDB line, because the local heuristic splits the stack trace into claims. Details and known misses are in `docs/evals.md` and `docs/FIXES.md`.
+
+## Data credit
+
+Logs come from [phamquiluan/RCAEval](https://github.com/phamquiluan/RCAEval) (MIT license), RE3 cases. They are recordings from demo shop systems where researchers broke one service on purpose.

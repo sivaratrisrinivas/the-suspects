@@ -1,0 +1,13 @@
+{
+  "model": "openai/gpt-oss-safeguard-20b",
+  "source": "data/test_suspect_agent_run1.txt",
+  "invented_lines": 0,
+  "wrong_service_lines": 0,
+  "unanswerable_nothing": "5/5",
+  "answerable_helpful": "13/15",
+  "answerable_misses": [
+    "Q12 front-end restart question returned NOTHING_IN_MY_LOG",
+    "Q15 checkoutservice failed with HTTP 413 request too large"
+  ],
+  "note": "Later rerun hit Groq daily quota and overwrote the JSON. This summary is from the completed first run."
+}

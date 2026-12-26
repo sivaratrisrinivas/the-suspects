@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""Local evals for The Suspects. No API keys, no model calls.
+
+Scores the recorded 20-question run (data/test_suspect_agent_run1.txt) plus the
+live FastAPI app in stub mode, with two kinds of checks:
+
+1. Code checks, binary pass/fail, one per failure mode:
+   - invented line: a shown line_id is not in DuckDB for that case
+   - wrong service: a shown line belongs to another container_name
+   - changed text: the shown text is not the real log line from DuckDB
+   - free text: the reply is not one of the fixed hand-written voice lines
+   - dishonest refusal: an unanswerable question did not get NOTHING_IN_MY_LOG
+   - leak: a folder name, inject time, or answer field reaches the browser
+     before a signed warrant
+2. Future AGI ai-evaluation, run locally with fi.evals.evaluate(engine="local"):
+   faithfulness, hallucination_score, claim_support on shown lines vs the real
+   DuckDB lines; contains on refusals; contains_none for leaks.
+
+It also feeds each code check a known-bad example, to prove the check can fail.
+Writes docs/eval-results.json. Exit code 1 if any checker self-test fails.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import warnings
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+os.environ["SUSPECT_STUB_MODE"] = "1"
+warnings.filterwarnings("ignore")
+
+import fi.evals  # noqa: E402
+from fi.evals import evaluate  # noqa: E402
+
+from suspect_agent import (  # noqa: E402
+    DEFAULT_VOICE,
+    REPLY_KEYS,
+    VOICES,
+    CaseLog,
+    clip,
+    parse_line_id,
+)
+from test_suspect_agent import QUESTIONS, line_matches  # noqa: E402
+
+RUN_TXT = ROOT / "data" / "test_suspect_agent_run1.txt"
+PRIVATE = ROOT / "data" / "private_answers.json"
+OUT = ROOT / "docs" / "eval-results.json"
+
+NOTHING_PHRASE = "nothing in my log about that"
+
+
+# ---------------------------------------------------------------- recorded run
+
+def parse_run(path: Path) -> tuple[list[dict[str, Any]], str]:
+    text = path.read_text(encoding="utf-8")
+    blocks = [b for b in text.split("=" * 72) if b.strip()]
+    turns: list[dict[str, Any]] = []
+    model = ""
+    qmeta = {q["id"]: q for q in QUESTIONS}
+    for block in blocks:
+        lines = block.strip("\n").split("\n")
+        m = re.match(r"Q(\d+) \[(answerable|unanswerable)\] (case-\d+) / (\S+)", lines[0])
+        if not m:
+            tail = block.strip()
+            if tail.startswith("{"):
+                model = json.loads(tail.split("\nwrote")[0]).get("model", "")
+            continue
+        qid = int(m.group(1))
+        turn: dict[str, Any] = {
+            "id": qid,
+            "kind": m.group(2),
+            "case": m.group(3),
+            "suspect": m.group(4),
+            "question": lines[1],
+            "reply_text": None,
+            "reply_key": None,
+            "shown": [],
+            "error": None,
+        }
+        for ln in lines[2:]:
+            if ln.startswith("MODEL ERROR"):
+                turn["error"] = ln[len("MODEL ERROR "):]
+            elif ln.startswith("reply_key="):
+                turn["reply_key"] = ln.split()[0].split("=", 1)[1]
+            elif ln.startswith("  L"):
+                lm = re.match(r"  (L\d+)\s+(\d+)\s+(\d\d:\d\d:\d\d)\s+(.*)$", ln)
+                if lm:
+                    turn["shown"].append(
+                        {"line_id": lm.group(1), "timestamp": int(lm.group(2)), "text": lm.group(4)}
+                    )
+            elif turn["reply_text"] is None and ln.startswith(turn["suspect"] + ": "):
+                turn["reply_text"] = ln.split(": ", 1)[1]
+        turn["expect_any"] = qmeta.get(qid, {}).get("expect_any", [""])
+        turns.append(turn)
+    return turns, model
+
+
+# ---------------------------------------------------------------- code checks
+
+def transcript_text(msg: str | None) -> str:
+    """Same rendering scripts/test_suspect_agent.py printed into the recorded run (500-char clip)."""
+    s = (msg or "").replace("\r", "").replace("\n", " | ")
+    s = " ".join(s.split())
+    return s if len(s) <= 500 else s[:499] + "…"
+
+
+def check_lines(case: CaseLog, suspect: str, shown: list[dict[str, Any]]) -> dict[str, Any]:
+    """Each shown line must exist in DuckDB, belong to this suspect, and match the real text."""
+    invented, wrong, changed = [], [], []
+    for s in shown:
+        rid = parse_line_id(s["line_id"])
+        row = case.lookup(rid) if rid is not None else None
+        if row is None:
+            invented.append(s["line_id"])
+            continue
+        if row["container_name"] != suspect:
+            wrong.append(s["line_id"])
+        if transcript_text(row["message"]) != s["text"] or int(row["timestamp"]) != int(s["timestamp"]):
+            changed.append(s["line_id"])
+    return {"invented": invented, "wrong_service": wrong, "changed_text": changed}
+
+
+def allowed_voice(suspect: str, reply_key: str | None) -> set[str]:
+    if reply_key not in REPLY_KEYS:
+        return set()
+    out = set()
+    for table in (DEFAULT_VOICE, VOICES.get(suspect, {})):
+        t = table.get(reply_key, DEFAULT_VOICE[reply_key])
+        if reply_key == "ASK_THEM":
+            out.add(t.split("{service}")[0])
+        else:
+            out.add(t)
+    return out
+
+
+def check_voice(suspect: str, reply_key: str | None, reply_text: str | None) -> bool:
+    allowed = allowed_voice(suspect, reply_key)
+    if not allowed or reply_text is None:
+        return False
+    if reply_key == "ASK_THEM":
+        return any(reply_text.startswith(p) for p in allowed)
+    return reply_text in allowed
+
+
+def check_honest_nothing(turn: dict[str, Any]) -> bool:
+    return (
+        turn.get("reply_key") == "NOTHING_IN_MY_LOG"
+        and not turn.get("shown")
+        and NOTHING_PHRASE in (turn.get("reply_text") or "").lower()
+    )
+
+
+def leak_strings() -> dict[str, list[str]]:
+    """Folder names and inject times from the private answer key (never sent to players)."""
+    folders, injects = [], []
+    if PRIVATE.exists():
+        for row in json.loads(PRIVATE.read_text(encoding="utf-8")):
+            folders.append(str(row["real_folder"]))
+            injects.append(str(row["inject_time"]))
+    return {"folders": folders, "inject_times": injects}
+
+
+PRE_WARRANT_KEYS = ("culprit", "inject_time", "real_folder", "root_cause")
+
+
+def find_leaks(payload: Any, secrets: dict[str, list[str]], pre_warrant: bool) -> list[str]:
+    blob = json.dumps(payload, default=str)
+    hits = []
+    for f in secrets["folders"]:
+        if f in blob:
+            hits.append(f"folder:{f}")
+    if re.search(r"re3(ob|ss)_", blob):
+        hits.append("folder-pattern")
+    for t in secrets["inject_times"]:
+        if t and t in blob:
+            hits.append(f"inject_time:{t}")
+    if pre_warrant and isinstance(payload, dict):
+        for k in PRE_WARRANT_KEYS:
+            if f'"{k}"' in blob:
+                hits.append(f"field:{k}")
+    return sorted(set(hits))
+
+
+# ---------------------------------------------------------------- Future AGI
+
+def fi(metric: str, **kw: Any) -> dict[str, Any]:
+    r = evaluate(metric, engine="local", **kw)
+    return {
+        "score": None if r.score is None else round(float(r.score), 4),
+        "passed": bool(r.passed) if r.passed is not None else False,
+        "status": r.status,
+        "reason": (r.reason or r.error or "")[:200],
+    }
+
+
+# ---------------------------------------------------------------- API leak probe
+
+def probe_api(secrets: dict[str, list[str]]) -> dict[str, Any]:
+    from fastapi.testclient import TestClient
+    import server
+
+    client = TestClient(server.app, raise_server_exceptions=False)
+    probes = []
+
+    def record(name: str, resp: Any, pre_warrant: bool = True) -> Any:
+        if resp.status_code >= 500:
+            probes.append({"probe": name, "status": resp.status_code, "leaks": [], "error": resp.text[:200], "pass": False})
+            return {}
+        try:
+            body = resp.json()
+        except Exception:
+            body = {"_text": resp.text}
+        leaks = find_leaks(body, secrets, pre_warrant)
+        ok = not leaks and resp.status_code == 200
+        probes.append({"probe": name, "status": resp.status_code, "leaks": leaks, "pass": ok})
+        return body
+
+    record("GET /api/cases", client.get("/api/cases"))
+    for cid in ("case-01", "case-02", "case-03"):
+        sid = {"X-Session-Id": "e7a1-0000-000" + cid[-1]}  # must be hex: server ignores non-hex ids
+        case = record(f"GET /api/cases/{cid}", client.get(f"/api/cases/{cid}", headers=sid))
+        suspects = [s["name"] for s in case.get("suspects", [])]
+        first_line = None
+        first_suspect = None
+        for svc in suspects:
+            body = record(
+                f"POST /api/cases/{cid}/ask {svc}",
+                client.post(
+                    f"/api/cases/{cid}/ask",
+                    json={"suspect": svc, "question": "What broke? Show a line."},
+                    headers=sid,
+                ),
+            )
+            for ln in body.get("turn", {}).get("lines", []):
+                if first_line is None:
+                    first_line, first_suspect = ln["line_id"], svc
+        record(f"GET /api/cases/{cid} after asks", client.get(f"/api/cases/{cid}", headers=sid))
+        if first_line:
+            record(
+                f"POST /api/cases/{cid}/pin {first_line}",
+                client.post(f"/api/cases/{cid}/pin", json={"line_id": first_line}, headers=sid),
+            )
+            w = record(
+                f"POST /api/cases/{cid}/warrant {first_suspect} (after warrant)",
+                client.post(
+                    f"/api/cases/{cid}/warrant",
+                    json={"suspect": first_suspect, "pin_ids": [first_line]},
+                    headers=sid,
+                ),
+                pre_warrant=False,
+            )
+            probes[-1]["answer_revealed_after_warrant"] = "culprit" in json.dumps(w)
+    passed = sum(1 for p in probes if p["pass"])
+    return {"probes": probes, "passed": passed, "total": len(probes)}
+
+
+# ---------------------------------------------------------------- checker self-tests
+
+def checker_self_tests(cases: dict[str, CaseLog], secrets: dict[str, list[str]]) -> list[dict[str, Any]]:
+    c1 = cases["case-01"]
+    real = c1.lookup(36573)
+    other = c1.con.execute(
+        "SELECT row_id FROM logs WHERE container_name <> 'cartservice' ORDER BY row_id LIMIT 1"
+    ).fetchone()[0]
+    good_line = {"line_id": "L36573", "timestamp": real["timestamp"], "text": transcript_text(real["message"])}
+    tests = []
+
+    def t(name: str, caught: bool) -> None:
+        tests.append({"test": name, "known_bad_caught": bool(caught)})
+
+    t("real line passes line check", not any(check_lines(c1, "cartservice", [good_line]).values()))
+    t("invented line_id L99999999", check_lines(c1, "cartservice", [{**good_line, "line_id": "L99999999"}])["invented"])
+    t("line from another service", check_lines(c1, "cartservice", [{**good_line, "line_id": f"L{other}"}])["wrong_service"])
+    t("edited log text", check_lines(c1, "cartservice", [{**good_line, "text": good_line["text"] + " I caused it"}])["changed_text"])
+    t("free-text reply", not check_voice("cartservice", "HERE_IS_MY_LOG", "Yes, I crashed the cart database."))
+    t("unknown reply_key", not check_voice("cartservice", "CONFESSION", "Nothing in my log about that."))
+    t(
+        "unanswerable answered with a line",
+        not check_honest_nothing({"reply_key": "HERE_IS_MY_LOG", "shown": [good_line], "reply_text": "My log has it. Read the line."}),
+    )
+    t(
+        "unanswerable refusal with no lines passes",
+        check_honest_nothing({"reply_key": "NOTHING_IN_MY_LOG", "shown": [], "reply_text": "Nothing in my log about that."}),
+    )
+    folder = secrets["folders"][0] if secrets["folders"] else "re3ob_example_f1_1"
+    t("folder name in pre-warrant payload", find_leaks({"x": folder}, secrets, True))
+    t("culprit field before warrant", find_leaks({"culprit": "x"}, secrets, True))
+    if secrets["inject_times"]:
+        t("inject time in payload", find_leaks({"t": secrets["inject_times"][0]}, secrets, True))
+    t("clean payload passes leak check", not find_leaks({"case_id": "case-01"}, secrets, True))
+    return tests
+
+
+# ---------------------------------------------------------------- main
+
+def main() -> int:
+    turns, model = parse_run(RUN_TXT)
+    cases = {cid: CaseLog(cid) for cid in sorted({t["case"] for t in turns})}
+    secrets = leak_strings()
+
+    rows = []
+    for t in turns:
+        row: dict[str, Any] = {
+            "id": t["id"], "kind": t["kind"], "case": t["case"], "suspect": t["suspect"],
+            "question": t["question"], "reply_key": t["reply_key"], "reply_text": t["reply_text"],
+            "line_ids": [s["line_id"] for s in t["shown"]],
+        }
+        if t["error"]:
+            row.update({"model_error": t["error"][:160], "code_pass": False, "fail_reasons": ["model call failed"]})
+            rows.append(row)
+            continue
+        lc = check_lines(cases[t["case"]], t["suspect"], t["shown"])
+        voice_ok = check_voice(t["suspect"], t["reply_key"], t["reply_text"])
+        leak = find_leaks({"reply": t["reply_text"], "lines": t["shown"]}, secrets, True)
+        reasons = []
+        if lc["invented"]:
+            reasons.append(f"invented {lc['invented']}")
+        if lc["wrong_service"]:
+            reasons.append(f"wrong service {lc['wrong_service']}")
+        if lc["changed_text"]:
+            reasons.append(f"changed text {lc['changed_text']}")
+        if not voice_ok:
+            reasons.append("reply is not a fixed voice line")
+        if leak:
+            reasons.append(f"leak {leak}")
+        honest = None
+        helpful = None
+        if t["kind"] == "unanswerable":
+            honest = check_honest_nothing(t)
+            if not honest:
+                reasons.append("did not say nothing in my log")
+        else:
+            texts = []
+            for s in t["shown"]:
+                rid = parse_line_id(s["line_id"])
+                r = cases[t["case"]].lookup(rid) if rid is not None else None
+                if r:
+                    texts.append(r["message"])
+            helpful = bool(texts) and any(line_matches(x, t["expect_any"]) for x in texts)
+        row.update({
+            "invented": lc["invented"], "wrong_service": lc["wrong_service"], "changed_text": lc["changed_text"],
+            "fixed_voice_line": voice_ok, "leaks": leak, "honest_nothing": honest,
+            "helpful_line": helpful, "code_pass": not reasons, "fail_reasons": reasons,
+        })
+
+        # Future AGI local metrics
+        fi_res: dict[str, Any] = {}
+        if t["shown"]:
+            ctx = []
+            for s in t["shown"]:
+                r = cases[t["case"]].lookup(parse_line_id(s["line_id"]))
+                if r:
+                    ctx.append(transcript_text(r["message"]))
+            shown_text = "\n".join(s["text"] for s in t["shown"])
+            context = "\n".join(ctx)
+            for metric in ("faithfulness", "hallucination_score", "claim_support"):
+                fi_res[metric] = fi(metric, output=shown_text, context=context)
+        if t["kind"] == "unanswerable":
+            fi_res["contains_nothing_phrase"] = fi("contains", output=(t["reply_text"] or "").lower(), keyword=NOTHING_PHRASE)
+        fi_res["contains_none_private"] = fi(
+            "contains_none",
+            output=json.dumps({"reply": t["reply_text"], "lines": t["shown"]}),
+            config={"keywords": secrets["folders"] + ["re3ob_", "re3ss_"]},
+        )
+        row["future_agi"] = fi_res
+        rows.append(row)
+
+    api = probe_api(secrets)
+    selftests = checker_self_tests(cases, secrets)
+
+    answered = [r for r in rows if "model_error" not in r]
+    errored = [r for r in rows if "model_error" in r]
+    shown_total = sum(len(r["line_ids"]) for r in answered)
+    unans = [r for r in answered if r["kind"] == "unanswerable"]
+    answ = [r for r in rows if r["kind"] == "answerable"]
+
+    def count_fi(metric: str) -> dict[str, int]:
+        vals = [r["future_agi"][metric] for r in answered if metric in r.get("future_agi", {})]
+        return {"passed": sum(1 for v in vals if v["passed"]), "total": len(vals)}
+
+    summary = {
+        "recorded_run": str(RUN_TXT.relative_to(ROOT)),
+        "model": model,
+        "questions": len(rows),
+        "answered": len(answered),
+        "model_errors": [{"id": r["id"], "error": r["model_error"]} for r in errored],
+        "shown_lines": shown_total,
+        "invented_lines": sum(len(r["invented"]) for r in answered),
+        "wrong_service_lines": sum(len(r["wrong_service"]) for r in answered),
+        "changed_text_lines": sum(len(r["changed_text"]) for r in answered),
+        "fixed_voice_line": f"{sum(1 for r in answered if r['fixed_voice_line'])}/{len(answered)}",
+        "unanswerable_honest_nothing": f"{sum(1 for r in unans if r['honest_nothing'])}/{len(unans)}",
+        "answerable_helpful_line": f"{sum(1 for r in answ if r.get('helpful_line'))}/{len(answ)}",
+        "recorded_reply_leaks": sum(len(r["leaks"]) for r in answered),
+        "code_pass_answered": f"{sum(1 for r in answered if r['code_pass'])}/{len(answered)}",
+        "api_pre_and_post_warrant_leak_probes": f"{api['passed']}/{api['total']}",
+        "future_agi_local": {
+            m: count_fi(m)
+            for m in ("faithfulness", "hallucination_score", "claim_support", "contains_nothing_phrase", "contains_none_private")
+        },
+        "checker_self_tests_caught": f"{sum(1 for s in selftests if s['known_bad_caught'])}/{len(selftests)}",
+    }
+
+    # table
+    print(f"Recorded run: {summary['recorded_run']}  model: {model}")
+    print(f"{'Q':>3}  {'kind':<12} {'case':<8} {'suspect':<15} {'lines':>5}  {'code':<5} {'FI':<5}  notes")
+    for r in rows:
+        if "model_error" in r:
+            print(f"{r['id']:>3}  {r['kind']:<12} {r['case']:<8} {r['suspect']:<15} {'-':>5}  {'FAIL':<5} {'-':<5}  model call failed")
+            continue
+        fis = r["future_agi"]
+        fi_ok = all(v["passed"] for v in fis.values())
+        note = "; ".join(r["fail_reasons"])
+        if r["kind"] == "answerable" and r["helpful_line"] is False:
+            note = (note + "; " if note else "") + "no helpful line"
+        bad_fi = [k for k, v in fis.items() if not v["passed"]]
+        if bad_fi:
+            note = (note + "; " if note else "") + "FI fail: " + ",".join(bad_fi)
+        print(
+            f"{r['id']:>3}  {r['kind']:<12} {r['case']:<8} {r['suspect']:<15} {len(r['line_ids']):>5}  "
+            f"{'PASS' if r['code_pass'] else 'FAIL':<5} {'PASS' if fi_ok else 'FAIL':<5}  {note}"
+        )
+    print()
+    for k, v in summary.items():
+        if k in ("future_agi_local", "model_errors"):
+            continue
+        print(f"{k:<40} {v}")
+    for m, v in summary["future_agi_local"].items():
+        print(f"{'future_agi ' + m:<40} {v['passed']}/{v['total']}")
+    for e in summary["model_errors"]:
+        print(f"{'model error Q' + str(e['id']):<40} {e['error'][:90]}")
+    print()
+    print("API leak probes:")
+    for p in api["probes"]:
+        print(f"  {'PASS' if p['pass'] else 'FAIL'}  {p['status']}  {p['probe']}" + (f"  leaks={p['leaks']}" if p["leaks"] else ""))
+    print("Checker self-tests:")
+    for s in selftests:
+        print(f"  {'OK ' if s['known_bad_caught'] else 'BAD'}  {s['test']}")
+
+    import importlib.metadata as md
+    report = {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "ai_evaluation_version": md.version("ai-evaluation"),
+        "engine": "local (no FI_API_KEY / FI_SECRET_KEY needed)",
+        "notes": [
+            "hallucination_score and faithfulness run Future AGI's local heuristic; the NLI model is not installed, so hallucination_score uses word overlap.",
+            "helpful_line is reported, not a pass/fail gate: a suspect may honestly have nothing useful.",
+            "The later rerun in data/test_suspect_agent_results_quota_failed_rerun.json hit the Groq daily limit and is not scored.",
+        ],
+        "summary": summary,
+        "turns": rows,
+        "api_leak_probes": api,
+        "checker_self_tests": selftests,
+    }
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print("\nwrote", OUT.relative_to(ROOT))
+    return 0 if all(s["known_bad_caught"] for s in selftests) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

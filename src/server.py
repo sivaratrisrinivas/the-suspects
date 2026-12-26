@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""FastAPI backend for The Suspects.
+
+Hard invariants:
+- Real RCAEval folder names (re3ob_*, re3ss_*), culprit, and inject_time stay
+  strictly in data/private_answers.json and NEVER reach the browser before a
+  signed warrant (and folder names NEVER reach the browser at all).
+- Suspects NEVER write free text: only verified DuckDB log lines + fixed
+  hand-written replies from src/suspect_agent.py.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import os
+import re
+import sys
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+WEB = ROOT / "web"
+PRIVATE_PATH = ROOT / "data" / "private_answers.json"
+
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from suspect_agent import (  # noqa: E402
+    CaseLog,
+    SuspectSession,
+    TurnResult,
+    clip,
+    hhmmss,
+    parse_line_id,
+    voice_line,
+)
+from tracing import tracer  # noqa: E402
+
+WEB_MODEL = os.environ.get("SUSPECT_MODEL", "openai/gpt-oss-20b")
+STUB_MODE = os.environ.get("SUSPECT_STUB_MODE", "").strip() == "1"
+
+# Public case metadata only — zero spoilers, zero folder names.
+CASE_META: dict[str, dict[str, Any]] = {
+    "case-01": {
+        "label": "Case 01",
+        "title": "Checkout stalls",
+        "symptom": "Shoppers hit pay. The till freezes.",
+        "starters": [
+            "What broke?",
+            "Who did you call?",
+            "Did you restart?",
+        ],
+    },
+    "case-02": {
+        "label": "Case 02",
+        "title": "Cart rejects adds",
+        "symptom": "Baskets won't take items. Everyone blames the warehouse.",
+        "starters": [
+            "What broke?",
+            "Any 405 or 500 errors?",
+            "Who did you call?",
+        ],
+    },
+    "case-03": {
+        "label": "Case 03",
+        "title": "Front door throws 500s",
+        "symptom": "The storefront slams shut. The back room is louder, not guiltier.",
+        "starters": [
+            "What broke?",
+            "Did you restart or get SIGTERM?",
+            "Any POST /cart 500s?",
+        ],
+    },
+}
+
+ERROR_PATTERN = r"error|err|fail|exception|timeout|500|warn|sigterm|not supported|refused"
+
+
+@dataclass
+class CasePlayerState:
+    shown_lines: dict[str, dict[str, Any]] = field(default_factory=dict)
+    pins: dict[str, dict[str, Any]] = field(default_factory=dict)
+    history: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    sessions: dict[str, SuspectSession] = field(default_factory=dict)
+    questions_asked: int = 0
+    started_at: float = field(default_factory=time.time)
+    warrant_result: dict[str, Any] | None = None
+
+
+@dataclass
+class PlayerSession:
+    session_id: str
+    cases: dict[str, CasePlayerState] = field(default_factory=dict)
+
+    def for_case(self, case_id: str) -> CasePlayerState:
+        if case_id not in self.cases:
+            self.cases[case_id] = CasePlayerState()
+        return self.cases[case_id]
+
+
+# In-memory caches (read-only DuckDB CaseLog per case, session state per player)
+_CASE_LOGS: dict[str, CaseLog] = {}
+_NAIVE_BASELINES: dict[str, dict[str, Any]] = {}
+_SESSIONS: dict[str, PlayerSession] = {}
+
+
+def get_case_log(case_id: str) -> CaseLog:
+    if case_id not in CASE_META:
+        raise HTTPException(status_code=404, detail="Unknown case.")
+    if case_id not in _CASE_LOGS:
+        _CASE_LOGS[case_id] = CaseLog(case_id)
+    return _CASE_LOGS[case_id]
+
+
+def get_naive_baseline(case_id: str) -> dict[str, Any]:
+    """Compute which service a naive error-line counter would blame."""
+    if case_id not in _NAIVE_BASELINES:
+        case = get_case_log(case_id)
+        rows = case.con.execute(
+            """
+            SELECT container_name,
+                   count(*) AS total_lines,
+                   sum(CASE WHEN regexp_matches(lower(message), ?) THEN 1 ELSE 0 END) AS error_lines
+            FROM logs
+            GROUP BY container_name
+            ORDER BY error_lines DESC, total_lines DESC
+            """,
+            [ERROR_PATTERN],
+        ).fetchall()
+        top = rows[0] if rows else ("unknown", 0, 0)
+        _NAIVE_BASELINES[case_id] = {
+            "service": str(top[0]),
+            "error_lines": int(top[2]),
+            "total_lines": int(top[1]),
+        }
+    return _NAIVE_BASELINES[case_id]
+
+
+def load_private_answer(case_id: str) -> dict[str, Any]:
+    if not PRIVATE_PATH.exists():
+        raise HTTPException(status_code=500, detail="Answer key unavailable.")
+    rows = json.loads(PRIVATE_PATH.read_text(encoding="utf-8"))
+    for row in rows:
+        if row.get("case_id") == case_id:
+            return row
+    raise HTTPException(status_code=404, detail="Answer key missing for case.")
+
+
+def get_player(request: Request, response: Response, x_session_id: str | None) -> PlayerSession:
+    sid = (x_session_id or request.cookies.get("suspects_sid") or "").strip()
+    if not sid or not re.fullmatch(r"[a-f0-9-]{8,64}", sid):
+        sid = str(uuid.uuid4())
+    if sid not in _SESSIONS:
+        _SESSIONS[sid] = PlayerSession(session_id=sid)
+    response.set_cookie(
+        key="suspects_sid",
+        value=sid,
+        httponly=True,
+        samesite="lax",
+        max_age=86400 * 7,
+    )
+    return _SESSIONS[sid]
+
+
+def serialize_line(ln: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "line_id": ln["line_id"],
+        "row_id": int(ln["row_id"]),
+        "timestamp": int(ln["timestamp"]),
+        "time": ln["time"],
+        "container_name": ln["container_name"],
+        "message": clip(ln["message"], 360),
+    }
+
+
+def sorted_pins(state: CasePlayerState) -> list[dict[str, Any]]:
+    return [
+        serialize_line(ln)
+        for ln in sorted(state.pins.values(), key=lambda x: (x["timestamp"], x["row_id"]))
+    ]
+
+
+def clean_root_cause_text(raw: str) -> str:
+    """Extract clean human-readable log excerpt from root_cause.txt without raw host/folder noise."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    first_line = s.splitlines()[0]
+    try:
+        row = next(csv.reader(io.StringIO(first_line)))
+        if len(row) >= 4:
+            return clip(row[3].strip(), 280)
+    except Exception:
+        pass
+    return clip(first_line, 280)
+
+
+def stub_ask(case: CaseLog, suspect: str, question: str) -> TurnResult:
+    """Offline DuckDB-backed stub used ONLY when SUSPECT_STUB_MODE=1 for UI tests.
+
+    Still enforces the zero-hallucination invariant: only real DuckDB lines + fixed voice lines.
+    """
+    q = question.lower()
+    if any(w in q for w in ("restart", "sigterm", "crash", "boot", "kill")):
+        pat = r"sigterm|restart|start|listen|exit|shut"
+    elif any(w in q for w in ("call", "talk", "who", "upstream", "downstream")):
+        pat = r"http|post |get |grpc|connect|cart|order|payment|redis|catalogue"
+    else:
+        pat = ERROR_PATTERN
+
+    rows = case.con.execute(
+        """
+        SELECT row_id, timestamp, container_name, message
+        FROM logs
+        WHERE container_name = ? AND regexp_matches(lower(message), ?)
+        ORDER BY timestamp DESC
+        LIMIT 3
+        """,
+        [suspect, pat],
+    ).fetchall()
+
+    if not rows:
+        rows = case.con.execute(
+            """
+            SELECT row_id, timestamp, container_name, message
+            FROM logs
+            WHERE container_name = ?
+            ORDER BY timestamp ASC
+            LIMIT 2
+            """,
+            [suspect],
+        ).fetchall()
+        reply_key = "BUSINESS_AS_USUAL" if rows else "NOTHING_IN_MY_LOG"
+    else:
+        reply_key = "HERE_IS_MY_LOG"
+
+    lines = [
+        {
+            "row_id": int(r[0]),
+            "line_id": f"L{int(r[0])}",
+            "timestamp": int(r[1]),
+            "time": hhmmss(int(r[1])),
+            "container_name": r[2],
+            "message": r[3],
+        }
+        for r in reversed(rows)
+    ]
+    return TurnResult(
+        case_id=case.case_id,
+        suspect=suspect,
+        question=question,
+        reply_key=reply_key,
+        reply_text=voice_line(suspect, reply_key, ""),
+        points_to="",
+        line_ids=[ln["line_id"] for ln in lines],
+        lines=lines,
+        retries=0,
+        fallback=False,
+        model="duckdb-stub",
+    )
+
+
+class AskRequest(BaseModel):
+    suspect: str = Field(..., min_length=1, max_length=64)
+    question: str = Field(..., min_length=1, max_length=280)
+
+
+class PinRequest(BaseModel):
+    line_id: str = Field(..., min_length=2, max_length=24)
+
+
+class WarrantRequest(BaseModel):
+    suspect: str = Field(..., min_length=1, max_length=64)
+    pin_ids: list[str] = Field(default_factory=list, max_length=12)
+
+
+app = FastAPI(title="The Suspects", docs_url=None, redoc_url=None)
+app.mount("/static", StaticFiles(directory=str(WEB)), name="static")
+
+
+@app.get("/")
+def serve_index() -> FileResponse:
+    return FileResponse(WEB / "index.html")
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "tracing_enabled": tracer.enabled,
+        "stub_mode": STUB_MODE,
+    }
+
+
+@app.get("/api/cases")
+def list_cases() -> dict[str, Any]:
+    items = []
+    for cid, meta in CASE_META.items():
+        case = get_case_log(cid)
+        items.append(
+            {
+                "case_id": cid,
+                "label": meta["label"],
+                "title": meta["title"],
+                "symptom": meta["symptom"],
+                "window_start": hhmmss(case.min_ts),
+                "window_end": hhmmss(case.max_ts),
+                "suspect_count": len(case.services),
+            }
+        )
+    return {"cases": items}
+
+
+@app.get("/api/cases/{case_id}")
+def get_case(
+    case_id: str,
+    request: Request,
+    response: Response,
+    x_session_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    case = get_case_log(case_id)
+    meta = CASE_META[case_id]
+    player = get_player(request, response, x_session_id)
+    state = player.for_case(case_id)
+
+    counts = dict(
+        case.con.execute(
+            "SELECT container_name, count(*) FROM logs GROUP BY container_name"
+        ).fetchall()
+    )
+    suspects = [
+        {"name": svc, "line_count": int(counts.get(svc, 0))}
+        for svc in case.services
+    ]
+
+    return {
+        "session_id": player.session_id,
+        "case_id": case_id,
+        "label": meta["label"],
+        "title": meta["title"],
+        "symptom": meta["symptom"],
+        "window_start": hhmmss(case.min_ts),
+        "window_end": hhmmss(case.max_ts),
+        "suspects": suspects,
+        "starters": meta["starters"],
+        "pins": sorted_pins(state),
+        "history": state.history,
+        "questions_asked": state.questions_asked,
+        "warrant": state.warrant_result,
+    }
+
+
+@app.post("/api/cases/{case_id}/ask")
+def ask_suspect(
+    case_id: str,
+    body: AskRequest,
+    request: Request,
+    response: Response,
+    x_session_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    case = get_case_log(case_id)
+    suspect = body.suspect.strip()
+    question = body.question.strip()
+    if suspect not in case.services:
+        raise HTTPException(status_code=400, detail="Unknown suspect for this case.")
+
+    player = get_player(request, response, x_session_id)
+    state = player.for_case(case_id)
+
+    with tracer.span(
+        "suspect.ask",
+        {
+            "case_id": case_id,
+            "suspect": suspect,
+            "question_len": len(question),
+            "model": "duckdb-stub" if STUB_MODE else WEB_MODEL,
+        },
+    ) as span:
+        if STUB_MODE:
+            result = stub_ask(case, suspect, question)
+        else:
+            if suspect not in state.sessions:
+                state.sessions[suspect] = SuspectSession(case, suspect, model=WEB_MODEL)
+            try:
+                result = state.sessions[suspect].ask(question)
+            except Exception as exc:
+                msg = str(exc)
+                if "429" in msg or "rate" in msg.lower() or "quota" in msg.lower():
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Model rate limit hit. Wait a moment and ask again.",
+                    ) from exc
+                raise HTTPException(
+                    status_code=502,
+                    detail="Could not reach the suspect model right now.",
+                ) from exc
+
+        span.attributes["reply_key"] = result.reply_key
+        span.attributes["line_count"] = len(result.lines)
+        span.attributes["retries"] = result.retries
+        span.attributes["fallback"] = result.fallback
+
+    state.questions_asked += 1
+    lines_out = []
+    for ln in result.lines:
+        state.shown_lines[ln["line_id"]] = ln
+        lines_out.append(serialize_line(ln))
+
+    turn_payload = {
+        "question": question,
+        "suspect": suspect,
+        "reply_key": result.reply_key,
+        "reply_text": result.reply_text,
+        "points_to": result.points_to,
+        "lines": lines_out,
+        "asked_at": time.strftime("%H:%M:%S", time.gmtime()),
+    }
+    state.history.setdefault(suspect, []).append(turn_payload)
+
+    tracer.record_eval_signal(
+        "suspect_grounding",
+        {
+            "case_id": case_id,
+            "suspect": suspect,
+            "reply_key": result.reply_key,
+            "verified_lines": len(lines_out),
+            "fallback": result.fallback,
+        },
+    )
+
+    return {
+        "turn": turn_payload,
+        "questions_asked": state.questions_asked,
+        "pins": sorted_pins(state),
+    }
+
+
+@app.post("/api/cases/{case_id}/pin")
+def toggle_pin(
+    case_id: str,
+    body: PinRequest,
+    request: Request,
+    response: Response,
+    x_session_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    case = get_case_log(case_id)
+    player = get_player(request, response, x_session_id)
+    state = player.for_case(case_id)
+
+    row_id = parse_line_id(body.line_id)
+    if row_id is None:
+        raise HTTPException(status_code=400, detail="Invalid line ID.")
+    line_id = f"L{row_id}"
+
+    if line_id in state.pins:
+        del state.pins[line_id]
+        pinned = False
+    else:
+        ln = state.shown_lines.get(line_id) or case.lookup(row_id)
+        if ln is None:
+            raise HTTPException(status_code=404, detail="Log line not found.")
+        state.pins[line_id] = ln
+        pinned = True
+
+    return {
+        "line_id": line_id,
+        "pinned": pinned,
+        "pins": sorted_pins(state),
+    }
+
+
+@app.post("/api/cases/{case_id}/warrant")
+def sign_warrant(
+    case_id: str,
+    body: WarrantRequest,
+    request: Request,
+    response: Response,
+    x_session_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    case = get_case_log(case_id)
+    player = get_player(request, response, x_session_id)
+    state = player.for_case(case_id)
+
+    suspect = body.suspect.strip()
+    if suspect not in case.services:
+        raise HTTPException(status_code=400, detail="Unknown suspect.")
+
+    own_pins = [p for p in state.pins.values() if p["container_name"] == suspect]
+    if not own_pins:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Pin at least one log line from {suspect} before signing a warrant.",
+        )
+
+    # Filter cited exhibit IDs to actual pinned lines (default to suspect's pins)
+    cited_ids = [lid for lid in body.pin_ids if lid in state.pins]
+    if not cited_ids:
+        cited_ids = [p["line_id"] for p in own_pins[:2]]
+
+    secret = load_private_answer(case_id)
+    culprit = str(secret["culprit"])
+    inject_ts = int(secret["inject_time"])
+    naive = get_naive_baseline(case_id)
+    correct = suspect == culprit
+    elapsed_sec = max(1, int(time.time() - state.started_at))
+
+    # NOTE: real_folder is intentionally NEVER included in the response.
+    reveal = {
+        "accused": suspect,
+        "cited_pin_ids": cited_ids,
+        "correct": correct,
+        "culprit": culprit,
+        "inject_time": hhmmss(inject_ts),
+        "root_cause_excerpt": clean_root_cause_text(str(secret.get("root_cause", ""))),
+        "questions_asked": state.questions_asked,
+        "elapsed_seconds": elapsed_sec,
+        "naive_baseline": {
+            "service": naive["service"],
+            "error_lines": naive["error_lines"],
+            "correct": naive["service"] == culprit,
+        },
+    }
+    state.warrant_result = reveal
+
+    tracer.record_eval_signal(
+        "warrant_signed",
+        {
+            "case_id": case_id,
+            "accused": suspect,
+            "correct": correct,
+            "questions_asked": state.questions_asked,
+            "naive_fooled": naive["service"] != culprit,
+        },
+    )
+
+    return {"warrant": reveal}
+
+
+@app.post("/api/cases/{case_id}/reset")
+def reset_case(
+    case_id: str,
+    request: Request,
+    response: Response,
+    x_session_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    get_case_log(case_id)
+    player = get_player(request, response, x_session_id)
+    player.cases[case_id] = CasePlayerState()
+    return {"ok": True}

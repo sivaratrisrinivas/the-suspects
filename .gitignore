@@ -1,0 +1,10 @@
+.venv/
+.env
+.env.*
+__pycache__/
+*.pyc
+.DS_Store
+*.log
+screenshots/
+data/raw/
+data/private_answers.json
