@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-12-26T00:04:16+00:00",
+  "generated_at_utc": "2026-12-26T16:31:14+00:00",
   "ai_evaluation_version": "1.1.0",
   "engine": "local (no FI_API_KEY / FI_SECRET_KEY needed)",
   "notes": [
@@ -27,7 +27,7 @@
     "answerable_helpful_line": "13/15",
     "recorded_reply_leaks": 0,
     "code_pass_answered": "19/19",
-    "api_pre_and_post_warrant_leak_probes": "47/47",
+    "api_pre_and_post_warrant_leak_probes": "74/74",
     "future_agi_local": {
       "faithfulness": {
         "passed": 12,
@@ -963,6 +963,60 @@
         "pass": true
       },
       {
+        "probe": "POST /api/cases/case-01/rookie/start",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-01/rookie/step 1",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-01/rookie/step 2",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-01/rookie/step 3",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-01/rookie/step 4",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "GET /api/cases/case-01/rookie",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-01/rookie/run",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "GET /api/cases/case-01 after Rookie (still unsolved)",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-01/rookie/reset",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
         "probe": "POST /api/cases/case-01/pin L20",
         "status": 200,
         "leaks": [],
@@ -1066,6 +1120,60 @@
         "pass": true
       },
       {
+        "probe": "POST /api/cases/case-02/rookie/start",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-02/rookie/step 1",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-02/rookie/step 2",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-02/rookie/step 3",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-02/rookie/step 4",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "GET /api/cases/case-02/rookie",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-02/rookie/run",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "GET /api/cases/case-02 after Rookie (still unsolved)",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-02/rookie/reset",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
         "probe": "POST /api/cases/case-02/pin L84546",
         "status": 200,
         "leaks": [],
@@ -1157,6 +1265,60 @@
         "pass": true
       },
       {
+        "probe": "POST /api/cases/case-03/rookie/start",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-03/rookie/step 1",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-03/rookie/step 2",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-03/rookie/step 3",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-03/rookie/step 4",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "GET /api/cases/case-03/rookie",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-03/rookie/run",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "GET /api/cases/case-03 after Rookie (still unsolved)",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
+        "probe": "POST /api/cases/case-03/rookie/reset",
+        "status": 200,
+        "leaks": [],
+        "pass": true
+      },
+      {
         "probe": "POST /api/cases/case-03/pin L76772",
         "status": 200,
         "leaks": [],
@@ -1170,8 +1332,8 @@
         "answer_revealed_after_warrant": true
       }
     ],
-    "passed": 47,
-    "total": 47
+    "passed": 74,
+    "total": 74
   },
   "checker_self_tests": [
     {

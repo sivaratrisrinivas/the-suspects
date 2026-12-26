@@ -1,0 +1,107 @@
+{
+  "generated_at_utc": "2026-12-26T16:31:09+00:00",
+  "summary": {
+    "mode": "stub (SUSPECT_STUB_MODE=1, suspects answer by keyword search, Rookie uses its fixed routine)",
+    "cases": 3,
+    "rookie_solved": "3/3",
+    "naive_rival_solved": "1/3",
+    "rookie_bad_citations": 0,
+    "rookie_over_budget": 0,
+    "rookie_self_signed": 0,
+    "rookie_response_leaks": 0,
+    "checker_self_tests_caught": "7/7"
+  },
+  "cases": [
+    {
+      "case_id": "case-01",
+      "mode": "stub",
+      "rookie_suspect": "cartservice",
+      "rookie_line_ids": [
+        "L36460",
+        "L66601",
+        "L66651"
+      ],
+      "rookie_questions": 4,
+      "rookie_correct": true,
+      "rookie_signed_itself": false,
+      "bad_citations": [],
+      "over_budget": false,
+      "leaks": [],
+      "naive_suspect": "cartservice",
+      "naive_error_lines": 756,
+      "naive_correct": true,
+      "status": "proposed",
+      "fallback_used": false
+    },
+    {
+      "case_id": "case-02",
+      "mode": "stub",
+      "rookie_suspect": "carts",
+      "rookie_line_ids": [
+        "L84546",
+        "L84573",
+        "L84646"
+      ],
+      "rookie_questions": 4,
+      "rookie_correct": true,
+      "rookie_signed_itself": false,
+      "bad_citations": [],
+      "over_budget": false,
+      "leaks": [],
+      "naive_suspect": "queue-master",
+      "naive_error_lines": 4927,
+      "naive_correct": false,
+      "status": "proposed",
+      "fallback_used": false
+    },
+    {
+      "case_id": "case-03",
+      "mode": "stub",
+      "rookie_suspect": "front-end",
+      "rookie_line_ids": [
+        "L44006"
+      ],
+      "rookie_questions": 4,
+      "rookie_correct": true,
+      "rookie_signed_itself": false,
+      "bad_citations": [],
+      "over_budget": false,
+      "leaks": [],
+      "naive_suspect": "queue-master",
+      "naive_error_lines": 4824,
+      "naive_correct": false,
+      "status": "proposed",
+      "fallback_used": false
+    }
+  ],
+  "checker_self_tests": [
+    {
+      "test": "good citation passes",
+      "known_bad_caught": true
+    },
+    {
+      "test": "invented citation",
+      "known_bad_caught": true
+    },
+    {
+      "test": "citation from another service",
+      "known_bad_caught": true
+    },
+    {
+      "test": "citation never shown to the Rookie",
+      "known_bad_caught": true
+    },
+    {
+      "test": "no citation at all",
+      "known_bad_caught": true
+    },
+    {
+      "test": "folder name in Rookie payload",
+      "known_bad_caught": true
+    },
+    {
+      "test": "culprit field in Rookie payload",
+      "known_bad_caught": true
+    }
+  ]
+}

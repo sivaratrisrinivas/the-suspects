@@ -63,6 +63,20 @@ A suspect never writes free text. The model can only return JSON `{line_ids, rep
 
 One question (Q15) got no answer: Groq rejected it with HTTP 413, request too large. Q5 fails the three Future AGI metrics even though its line is identical to the DuckDB line, because the local heuristic splits the stack trace into claims. Details and known misses are in `docs/evals.md` and `docs/FIXES.md`.
 
+## The Rookie
+
+A rival AI detective. It reads the same public briefing, writes a plan, questions the same suspects through the same log-only engine, and stops within 10 questions with a proposed warrant. It cannot sign. You sign it.
+
+Open the **Rookie** tab, press **Watch Rookie**, then **Next step** or **Run to warrant**. **Sign Rookie's Warrant** pins its cited lines and signs through the normal warrant step.
+
+Routes: `POST /api/cases/{case_id}/rookie/start`, `/step`, `/run`, `/reset`, and `GET /api/cases/{case_id}/rookie`. In stub mode the Rookie follows a fixed routine. Otherwise it uses Groq (`ROOKIE_MODEL`, defaulting to the suspect model) and falls back to the routine if the model fails.
+
+```bash
+python scripts/eval_rookie.py   # stub mode, no keys
+```
+
+Stub-mode result on the 3 cases: the Rookie solved 3/3, the simple rival (most error lines) solved 1/3. Details: `docs/rookie-eval.json`.
+
 ## Data credit
 
 Logs come from [phamquiluan/RCAEval](https://github.com/phamquiluan/RCAEval) (MIT license), RE3 cases. They are recordings from demo shop systems where researchers broke one service on purpose.

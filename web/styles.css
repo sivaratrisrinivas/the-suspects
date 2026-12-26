@@ -938,3 +938,160 @@ button:active:not(:disabled) {
     grid-template-columns: 1fr;
   }
 }
+
+/* ── VIEW 4: THE ROOKIE ─────────────────────────────────────── */
+.view-rookie {
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 20px 44px;
+}
+
+.rookie-budget {
+  font-family: var(--mono);
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.rookie-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.rookie-intro {
+  margin: 0;
+  color: var(--ink-muted);
+  max-width: 52ch;
+}
+
+.rookie-error {
+  border: 1px solid var(--red);
+  color: var(--red-dark);
+  background: var(--red-soft);
+  padding: 10px 12px;
+  font-size: 14px;
+}
+
+.rookie-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 22px;
+}
+
+.plan-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--hairline);
+}
+
+.plan-item {
+  display: grid;
+  grid-template-columns: 22px minmax(90px, 140px) minmax(120px, 180px) 1fr;
+  gap: 8px 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--hairline);
+  align-items: baseline;
+}
+
+.plan-n,
+.note-step {
+  font-family: var(--mono);
+  color: var(--ink-faint);
+}
+
+.plan-who,
+.note-who {
+  font-family: var(--mono);
+  font-weight: 600;
+}
+
+.plan-check { font-family: var(--mono); font-size: 13px; }
+.plan-why { color: var(--ink-muted); font-size: 14px; }
+
+.note-entry {
+  background: var(--paper-card);
+  border: 1px solid var(--hairline);
+  padding: 12px 14px;
+  margin-bottom: 10px;
+}
+
+.note-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: baseline;
+  margin-bottom: 4px;
+}
+
+.note-q { color: var(--ink-muted); }
+
+.note-reply {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+
+.note-reason {
+  margin: 8px 0 0;
+  color: var(--ink-muted);
+  font-size: 14px;
+}
+
+.note-reason.current {
+  border-left: 2px solid var(--ink);
+  padding-left: 10px;
+}
+
+.log-row.kept { background: var(--red-soft); }
+
+.kept-tag {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--red-dark);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.rookie-proposal {
+  border: 1px solid var(--ink);
+  background: var(--paper-card);
+  padding: 16px 18px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.proposal-who {
+  font-family: var(--mono);
+  font-size: 26px;
+  font-weight: 600;
+}
+
+.proposal-why { margin: 0; }
+
+.proposal-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.mode-note {
+  font-family: var(--mono);
+  font-weight: 400;
+  color: var(--ink-faint);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+@media (max-width: 640px) {
+  .plan-item {
+    grid-template-columns: 22px 1fr;
+  }
+  .plan-check, .plan-why { grid-column: 2; }
+  .mode-toggle { flex-wrap: wrap; }
+}

@@ -27,6 +27,9 @@
         <button class="mode-btn" id="tabBoard" role="tab" aria-selected="false" data-view="board">
           Board <span class="pin-badge" id="pinBadge">0</span>
         </button>
+        <button class="mode-btn" id="tabRookie" role="tab" aria-selected="false" data-view="rookie">
+          Rookie
+        </button>
       </div>
     </header>
 
@@ -81,6 +84,33 @@
           <div class="sheet-foot" id="boardFoot">
             <span class="foot-hint" id="boardHint"></span>
             <button class="key-red" id="btnOpenWarrant" disabled>Sign Warrant →</button>
+          </div>
+        </div>
+      </section>
+
+
+      <!-- VIEW 4: THE ROOKIE -->
+      <section class="view view-rookie" id="viewRookie">
+        <div class="sheet-wrap">
+          <div class="sheet-head">
+            <div>
+              <div class="eyebrow">THE ROOKIE · RIVAL DETECTIVE</div>
+              <h2 class="sheet-title">Watch the Rookie work</h2>
+            </div>
+            <div class="rookie-budget" id="rookieBudget">0/10</div>
+          </div>
+
+          <div class="rookie-actions" id="rookieActions">
+            <button type="button" class="key-dark" id="btnRookieWatch">Watch Rookie</button>
+            <button type="button" class="key-ghost" id="btnRookieStep" hidden>Next step</button>
+            <button type="button" class="key-ghost" id="btnRookieRun" hidden>Run to warrant</button>
+            <button type="button" class="key-ghost" id="btnRookieReset" hidden>Start over</button>
+          </div>
+
+          <div class="rookie-error" id="rookieError" hidden></div>
+
+          <div id="rookieBody">
+            <p class="rookie-intro">The Rookie gets the same briefing you do. It asks the same suspects, 10 questions max. It can propose a warrant. Only you can sign it.</p>
           </div>
         </div>
       </section>

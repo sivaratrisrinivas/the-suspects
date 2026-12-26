@@ -44,3 +44,17 @@ Helpful line (answerable questions that returned a line matching the expected cl
 ## Bug found by this eval
 
 case-02 has one log row with a null message (rabbitmq, row 1119). Asking rabbitmq in stub mode crashed the server with `AttributeError: 'NoneType' object has no attribute 'replace'`. `clip()` in `src/suspect_agent.py` now treats a null message as empty text.
+
+## The Rookie vs the simple rival (26 Dec 2026, stub mode)
+
+`scripts/eval_rookie.py`, stub mode only. No Groq calls. Suspects answer by keyword search, and the Rookie follows its fixed routine, so this does not measure live-model play.
+
+| Case | Rookie | Questions | Simple rival (most error lines) |
+|---|---|---|---|
+| case-01 | cartservice, right | 4 | cartservice, right |
+| case-02 | carts, right | 4 | queue-master, wrong |
+| case-03 | front-end, right | 4 | queue-master, wrong |
+
+Solved: Rookie 3/3, simple rival 1/3. Bad citations 0, over budget 0, self-signed 0, leaks in Rookie responses 0. Checker self-tests 7/7.
+
+API leak probes in `scripts/run_fi_evals.py` now include the Rookie routes: 74/74 pass.

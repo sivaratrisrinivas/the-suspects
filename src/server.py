@@ -37,6 +37,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from suspect_agent import (  # noqa: E402
+    DEFAULT_MODEL as DEFAULT_SUSPECT_MODEL,
     CaseLog,
     SuspectSession,
     TurnResult,
@@ -46,6 +47,8 @@ from suspect_agent import (  # noqa: E402
     voice_line,
 )
 from tracing import tracer  # noqa: E402
+import rookie_agent  # noqa: E402
+from rookie_agent import RookieRun  # noqa: E402
 
 WEB_MODEL = os.environ.get("SUSPECT_MODEL", "openai/gpt-oss-20b")
 STUB_MODE = os.environ.get("SUSPECT_STUB_MODE", "").strip() == "1"
@@ -96,6 +99,8 @@ class CasePlayerState:
     questions_asked: int = 0
     started_at: float = field(default_factory=time.time)
     warrant_result: dict[str, Any] | None = None
+    rookie: RookieRun | None = None
+    rookie_sessions: dict[str, SuspectSession] = field(default_factory=dict)
 
 
 @dataclass
@@ -558,3 +563,181 @@ def reset_case(
     player = get_player(request, response, x_session_id)
     player.cases[case_id] = CasePlayerState()
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- The Rookie
+# The Rookie questions suspects through the same engine as the player, keeps a
+# notebook, and proposes a warrant. It never signs. The human signs through
+# POST /api/cases/{case_id}/warrant.
+
+ROOKIE_MODEL = os.environ.get("ROOKIE_MODEL", "").strip() or DEFAULT_SUSPECT_MODEL
+
+
+def _rookie_briefing(case_id: str, case: CaseLog) -> dict[str, Any]:
+    meta = CASE_META[case_id]
+    return {
+        "label": meta["label"],
+        "title": meta["title"],
+        "symptom": meta["symptom"],
+        "window_start": hhmmss(case.min_ts),
+        "window_end": hhmmss(case.max_ts),
+    }
+
+
+def _rookie_ask(case: CaseLog, state: CasePlayerState) -> Any:
+    def ask(suspect: str, question: str) -> TurnResult:
+        with tracer.span(
+            "suspect.ask",
+            {
+                "case_id": case.case_id,
+                "suspect": suspect,
+                "asked_by": "rookie",
+                "model": "duckdb-stub" if STUB_MODE else WEB_MODEL,
+            },
+        ):
+            if STUB_MODE:
+                return stub_ask(case, suspect, question)
+            if suspect not in state.rookie_sessions:
+                state.rookie_sessions[suspect] = SuspectSession(case, suspect, model=WEB_MODEL)
+            return state.rookie_sessions[suspect].ask(question)
+
+    return ask
+
+
+def _rookie_state(case_id: str, request: Request, response: Response, x_session_id: str | None) -> tuple[CaseLog, CasePlayerState]:
+    case = get_case_log(case_id)
+    player = get_player(request, response, x_session_id)
+    return case, player.for_case(case_id)
+
+
+def _model_error(exc: Exception) -> HTTPException:
+    msg = str(exc)
+    if "429" in msg or "rate" in msg.lower() or "quota" in msg.lower():
+        return HTTPException(status_code=503, detail="Model rate limit hit. Wait a moment and try again.")
+    return HTTPException(status_code=502, detail="The Rookie could not reach its model right now.")
+
+
+@app.post("/api/cases/{case_id}/rookie/start")
+def rookie_start(
+    case_id: str,
+    request: Request,
+    response: Response,
+    x_session_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    case, state = _rookie_state(case_id, request, response, x_session_id)
+    state.rookie_sessions = {}
+    with tracer.span("rookie.plan", {"case_id": case_id, "stub": STUB_MODE}) as span:
+        state.rookie = rookie_agent.start_run(
+            case_id,
+            list(case.services),
+            _rookie_briefing(case_id, case),
+            STUB_MODE,
+            ROOKIE_MODEL,
+        )
+        span.attributes["plan_steps"] = len(state.rookie.plan)
+    return {"rookie": state.rookie.view()}
+
+
+@app.get("/api/cases/{case_id}/rookie")
+def rookie_get(
+    case_id: str,
+    request: Request,
+    response: Response,
+    x_session_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _, state = _rookie_state(case_id, request, response, x_session_id)
+    return {"rookie": state.rookie.view() if state.rookie else None}
+
+
+def _ensure_rookie(case_id: str, case: CaseLog, state: CasePlayerState) -> RookieRun:
+    if state.rookie is None:
+        with tracer.span("rookie.plan", {"case_id": case_id, "stub": STUB_MODE}):
+            state.rookie = rookie_agent.start_run(
+                case_id,
+                list(case.services),
+                _rookie_briefing(case_id, case),
+                STUB_MODE,
+                ROOKIE_MODEL,
+            )
+    return state.rookie
+
+
+@app.post("/api/cases/{case_id}/rookie/step")
+def rookie_step(
+    case_id: str,
+    request: Request,
+    response: Response,
+    x_session_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    case, state = _rookie_state(case_id, request, response, x_session_id)
+    run = _ensure_rookie(case_id, case, state)
+    before = run.questions_used
+    was = run.status
+    try:
+        with tracer.span("rookie.step", {"case_id": case_id, "stub": STUB_MODE}) as span:
+            rookie_agent.step(run, _rookie_ask(case, state))
+            span.attributes["questions_used"] = run.questions_used
+            span.attributes["asked"] = run.questions_used - before
+            span.attributes["status"] = run.status
+    except Exception as exc:
+        raise _model_error(exc) from exc
+    if run.status == "proposed" and was != "proposed" and run.proposed_warrant:
+        tracer.record_eval_signal(
+            "rookie_propose_warrant",
+            {
+                "case_id": case_id,
+                "suspect": run.proposed_warrant["suspect"],
+                "questions_used": run.questions_used,
+                "signed": False,
+            },
+        )
+        with tracer.span(
+            "rookie.propose_warrant",
+            {"case_id": case_id, "suspect": run.proposed_warrant["suspect"], "questions_used": run.questions_used},
+        ):
+            pass
+    return {"rookie": run.view()}
+
+
+@app.post("/api/cases/{case_id}/rookie/run")
+def rookie_run(
+    case_id: str,
+    request: Request,
+    response: Response,
+    x_session_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    case, state = _rookie_state(case_id, request, response, x_session_id)
+    run = _ensure_rookie(case_id, case, state)
+    was = run.status
+    try:
+        guard = 0
+        while run.status != "proposed" and guard <= rookie_agent.BUDGET + 2:
+            with tracer.span("rookie.step", {"case_id": case_id, "stub": STUB_MODE}) as span:
+                rookie_agent.step(run, _rookie_ask(case, state))
+                span.attributes["questions_used"] = run.questions_used
+                span.attributes["status"] = run.status
+            guard += 1
+        if run.status != "proposed":
+            rookie_agent.run_to_proposal(run, _rookie_ask(case, state))
+    except Exception as exc:
+        raise _model_error(exc) from exc
+    if run.status == "proposed" and was != "proposed" and run.proposed_warrant:
+        with tracer.span(
+            "rookie.propose_warrant",
+            {"case_id": case_id, "suspect": run.proposed_warrant["suspect"], "questions_used": run.questions_used},
+        ):
+            pass
+    return {"rookie": run.view()}
+
+
+@app.post("/api/cases/{case_id}/rookie/reset")
+def rookie_reset(
+    case_id: str,
+    request: Request,
+    response: Response,
+    x_session_id: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _, state = _rookie_state(case_id, request, response, x_session_id)
+    state.rookie = None
+    state.rookie_sessions = {}
+    return {"ok": True, "rookie": None}

@@ -244,6 +244,20 @@ def probe_api(secrets: dict[str, list[str]]) -> dict[str, Any]:
                 if first_line is None:
                     first_line, first_suspect = ln["line_id"], svc
         record(f"GET /api/cases/{cid} after asks", client.get(f"/api/cases/{cid}", headers=sid))
+        # The Rookie: plan, each step, the proposal, and a reset. All before any warrant.
+        rsid = {"X-Session-Id": "e7a1-1000-000" + cid[-1]}
+        record(f"POST /api/cases/{cid}/rookie/start", client.post(f"/api/cases/{cid}/rookie/start", headers=rsid))
+        for i in range(12):
+            rb = record(
+                f"POST /api/cases/{cid}/rookie/step {i + 1}",
+                client.post(f"/api/cases/{cid}/rookie/step", headers=rsid),
+            )
+            if (rb.get("rookie") or {}).get("status") == "proposed":
+                break
+        record(f"GET /api/cases/{cid}/rookie", client.get(f"/api/cases/{cid}/rookie", headers=rsid))
+        record(f"POST /api/cases/{cid}/rookie/run", client.post(f"/api/cases/{cid}/rookie/run", headers=rsid))
+        record(f"GET /api/cases/{cid} after Rookie (still unsolved)", client.get(f"/api/cases/{cid}", headers=rsid))
+        record(f"POST /api/cases/{cid}/rookie/reset", client.post(f"/api/cases/{cid}/rookie/reset", headers=rsid))
         if first_line:
             record(
                 f"POST /api/cases/{cid}/pin {first_line}",

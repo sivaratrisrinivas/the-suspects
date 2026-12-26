@@ -9,6 +9,9 @@
     error: "",
     selectedCulprit: null,
     selectedExhibits: new Set(),
+    rookie: null,
+    rookieBusy: false,
+    rookieError: "",
   };
 
   const el = {
@@ -33,6 +36,15 @@
     btnOpenWarrant: document.getElementById("btnOpenWarrant"),
     btnBackToRoom: document.getElementById("btnBackToRoom"),
     warrantPaper: document.getElementById("warrantPaper"),
+    tabRookie: document.getElementById("tabRookie"),
+    viewRookie: document.getElementById("viewRookie"),
+    rookieBudget: document.getElementById("rookieBudget"),
+    rookieBody: document.getElementById("rookieBody"),
+    rookieError: document.getElementById("rookieError"),
+    btnRookieWatch: document.getElementById("btnRookieWatch"),
+    btnRookieStep: document.getElementById("btnRookieStep"),
+    btnRookieRun: document.getElementById("btnRookieRun"),
+    btnRookieReset: document.getElementById("btnRookieReset"),
   };
 
   async function api(url, opts = {}) {
@@ -71,12 +83,16 @@
     el.viewInterrogate.classList.toggle("active", next === "interrogate");
     el.viewBoard.classList.toggle("active", next === "board");
     el.viewWarrant.classList.toggle("active", next === "warrant");
+    el.viewRookie.classList.toggle("active", next === "rookie");
     el.tabInterrogate.classList.toggle("active", next === "interrogate");
     el.tabInterrogate.setAttribute("aria-selected", String(next === "interrogate"));
     el.tabBoard.classList.toggle("active", next === "board" || next === "warrant");
     el.tabBoard.setAttribute("aria-selected", String(next === "board" || next === "warrant"));
+    el.tabRookie.classList.toggle("active", next === "rookie");
+    el.tabRookie.setAttribute("aria-selected", String(next === "rookie"));
     if (next === "board") renderBoard();
     if (next === "warrant") renderWarrant();
+    if (next === "rookie") renderRookie();
   }
 
   function renderCaseSwitcher() {
@@ -354,6 +370,8 @@
     state.loading = false;
     state.selectedCulprit = null;
     state.selectedExhibits.clear();
+    state.rookie = null;
+    state.rookieError = "";
     const data = await api(`/api/cases/${encodeURIComponent(caseId)}`);
     state.caseData = data;
     state.activeSuspect = data.suspects[0]?.name || null;
@@ -437,6 +455,10 @@
 
   el.tabInterrogate.addEventListener("click", () => setView("interrogate"));
   el.tabBoard.addEventListener("click", () => setView("board"));
+  el.tabRookie.addEventListener("click", async () => {
+    if (!state.rookie) await loadRookie();
+    setView("rookie");
+  });
   el.btnBackToRoom.addEventListener("click", () => setView("interrogate"));
   el.btnOpenWarrant.addEventListener("click", () => setView("warrant"));
 
@@ -516,6 +538,134 @@
     if (!cb) return;
     if (cb.checked) state.selectedExhibits.add(cb.dataset.exhibit);
     else state.selectedExhibits.delete(cb.dataset.exhibit);
+  });
+
+
+  function rookieLogRows(lines, pins) {
+    const kept = new Set(pins || []);
+    return (lines || [])
+      .map(
+        (ln) => '\n          <div class="log-row ' + (kept.has(ln.line_id) ? "kept" : "") + '">\n            <span class="log-id">' + escapeHtml(ln.line_id) + '</span>\n            <span class="log-time">' + escapeHtml(ln.time) + '</span>\n            <span class="log-msg">' + escapeHtml(ln.message) + '</span>\n            ' + (kept.has(ln.line_id) ? '<span class="kept-tag">kept</span>' : "") + '\n          </div>'
+      )
+      .join("");
+  }
+
+  function renderRookie() {
+    const r = state.rookie;
+    const busy = state.rookieBusy;
+    el.rookieError.hidden = !state.rookieError;
+    el.rookieError.textContent = state.rookieError || "";
+
+    el.btnRookieWatch.hidden = !!r;
+    el.btnRookieWatch.disabled = busy;
+    el.btnRookieStep.hidden = !r || r.status === "proposed";
+    el.btnRookieStep.disabled = busy;
+    el.btnRookieRun.hidden = !r || r.status === "proposed";
+    el.btnRookieRun.disabled = busy;
+    el.btnRookieReset.hidden = !r;
+    el.btnRookieReset.disabled = busy;
+
+    const used = r ? r.questions_used : 0;
+    el.rookieBudget.textContent = used + "/10";
+
+    if (!r) {
+      el.rookieBody.innerHTML = '<p class="rookie-intro">The Rookie gets the same briefing you do. It asks the same suspects, 10 questions max. It can propose a warrant. Only you can sign it.</p>';
+      return;
+    }
+
+    const plan = (r.plan || [])
+      .map(
+        (p) => '<li class="plan-item"><span class="plan-n">' + escapeHtml(p.order) + '</span><span class="plan-who">' + escapeHtml(p.suspect) + '</span><span class="plan-check">' + escapeHtml(p.check) + '</span><span class="plan-why">' + escapeHtml(p.why) + '</span></li>'
+      )
+      .join("");
+
+    const notes = (r.notebook || [])
+      .map(
+        (n) => '<article class="note-entry"><div class="note-head"><span class="note-step">' + escapeHtml(n.step) + '</span><span class="note-who">' + escapeHtml(n.suspect) + '</span><span class="note-q">' + escapeHtml(n.question) + '</span></div><p class="note-reply">' + escapeHtml(n.reply_text) + '</p>' + (n.lines && n.lines.length ? '<div class="log-tape">' + rookieLogRows(n.lines, n.pins_kept) + '</div>' : "") + '<p class="note-reason">' + escapeHtml(n.reasoning) + '</p></article>'
+      )
+      .join("");
+
+    let proposal = "";
+    const w = r.proposed_warrant;
+    if (r.status === "proposed" && w) {
+      const signed = state.caseData && state.caseData.warrant;
+      proposal = '<section class="rookie-proposal"><div class="eyebrow">PROPOSED WARRANT · NOT SIGNED</div><div class="proposal-who">' + escapeHtml(w.suspect) + '</div><p class="proposal-why">' + escapeHtml(w.rationale) + '</p>' + (w.lines && w.lines.length ? '<div class="log-tape">' + rookieLogRows(w.lines, w.line_ids) + '</div>' : "") + '<div class="proposal-actions"><span class="foot-hint">The Rookie can\'t sign. You decide.</span>' + (signed ? '<button type="button" class="key-dark" id="btnSeeVerdict">See verdict →</button>' : '<button type="button" class="key-red" id="btnSignRookie"' + (busy ? " disabled" : "") + '>Sign Rookie\'s Warrant</button>') + '</div></section>';
+    }
+
+    const modeNote = r.mode === "stub" ? ' <span class="mode-note">offline stub</span>' : "";
+
+    el.rookieBody.innerHTML =
+      '<section class="rookie-block"><div class="eyebrow">PLAN' + modeNote + '</div><ol class="plan-list">' + plan + '</ol></section>' +
+      '<section class="rookie-block"><div class="eyebrow">NOTEBOOK</div>' +
+      (busy ? '<div class="tape-loading"><span class="pulse-dot"></span><span>Rookie is asking…</span></div>' : "") +
+      (notes || (!busy ? '<p class="rookie-intro">No questions yet. Take the next step.</p>' : "")) +
+      (r.reasoning && r.status !== "proposed" ? '<p class="note-reason current">' + escapeHtml(r.reasoning) + '</p>' : "") +
+      '</section>' + proposal;
+  }
+
+  async function rookieCall(path) {
+    if (state.rookieBusy) return;
+    state.rookieBusy = true;
+    state.rookieError = "";
+    renderRookie();
+    try {
+      const data = await api('/api/cases/' + encodeURIComponent(state.caseId) + '/rookie/' + path, { method: "POST" });
+      state.rookie = data.rookie;
+    } catch (err) {
+      state.rookieError = err.message || "The Rookie could not continue.";
+    } finally {
+      state.rookieBusy = false;
+      renderRookie();
+    }
+  }
+
+  async function loadRookie() {
+    try {
+      const data = await api('/api/cases/' + encodeURIComponent(state.caseId) + '/rookie');
+      state.rookie = data.rookie;
+    } catch (err) {
+      state.rookie = null;
+    }
+  }
+
+  async function signRookieWarrant() {
+    const w = state.rookie && state.rookie.proposed_warrant;
+    if (!w || state.rookieBusy) return;
+    state.rookieBusy = true;
+    renderRookie();
+    try {
+      for (const lid of w.line_ids || []) {
+        const pinned = (state.caseData.pins || []).some((p) => p.line_id === lid);
+        if (!pinned) {
+          const data = await api('/api/cases/' + encodeURIComponent(state.caseId) + '/pin', {
+            method: "POST",
+            body: JSON.stringify({ line_id: lid }),
+          });
+          state.caseData.pins = data.pins;
+        }
+      }
+      const data = await api('/api/cases/' + encodeURIComponent(state.caseId) + '/warrant', {
+        method: "POST",
+        body: JSON.stringify({ suspect: w.suspect, pin_ids: w.line_ids || [] }),
+      });
+      state.caseData.warrant = data.warrant;
+      state.rookieBusy = false;
+      renderPinBadge();
+      setView("warrant");
+    } catch (err) {
+      state.rookieBusy = false;
+      state.rookieError = err.message || "Could not sign warrant.";
+      renderRookie();
+    }
+  }
+
+  el.btnRookieWatch.addEventListener("click", () => rookieCall("start"));
+  el.btnRookieStep.addEventListener("click", () => rookieCall("step"));
+  el.btnRookieRun.addEventListener("click", () => rookieCall("run"));
+  el.btnRookieReset.addEventListener("click", () => rookieCall("reset"));
+  el.rookieBody.addEventListener("click", (e) => {
+    if (e.target.closest("#btnSignRookie")) signRookieWarrant();
+    if (e.target.closest("#btnSeeVerdict")) setView("warrant");
   });
 
   async function init() {
