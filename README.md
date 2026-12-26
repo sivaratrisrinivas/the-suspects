@@ -4,6 +4,8 @@ An on-call training game. A shop breaks, and you question the services like susp
 
 **Track 02: Engineering at enterprise scale.**
 
+**Play live:** https://the-suspects-srini5.vercel.app
+
 **Problem:** when a system with many services breaks, on-call engineers dig through logs from every service, and the loudest service is often not the guilty one. The Suspects lets engineers practise that hunt on real recorded failures, where the answer is known and checked.
 
 ## Stack
@@ -35,6 +37,10 @@ python scripts/play_cli.py
 # Local evals, no keys and no model calls
 python scripts/run_fi_evals.py
 ```
+
+Cost guard: each player gets `MAX_QUESTIONS_PER_CASE` questions per case (default 20), then a 429 asks them to pin evidence or reset. Questions over 280 characters are rejected. A repeated question returns the cached verified answer with `"cached": true` and no model call.
+
+Docker: `docker build -t the-suspects . && docker run -p 7860:7860 -e GROQ_API_KEY the-suspects` serves on port 7860 (`PORT` overrides it). The image builds the answer key at build time, so it is never committed.
 
 No Groq key? Start the web UI with `SUSPECT_STUB_MODE=1`. Suspects then answer from DuckDB with simple keyword search, still only with real log lines.
 
