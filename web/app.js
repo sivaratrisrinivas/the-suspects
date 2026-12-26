@@ -284,20 +284,41 @@
       return;
     }
 
-    el.boardList.innerHTML = pins
-      .map(
-        (ln) => `
-          <div class="board-row">
-            <span class="log-time">${escapeHtml(ln.time)}</span>
-            <span class="board-svc">${escapeHtml(ln.container_name)}</span>
-            <span class="log-id">${escapeHtml(ln.line_id)}</span>
-            ${logMessage(ln.message, `${state.caseId}|board|${ln.line_id}`)}
-            <button type="button" class="pin-btn" data-unpin="${escapeHtml(ln.line_id)}">Remove</button>
-            ${explainBlock(ln.container_name, ln.line_id)}
-          </div>
-        `
-      )
-      .join("");
+    const mismatches = state.caseData?.mismatches || [];
+    const mismatchHtml = mismatches.length
+      ? `
+        <div class="mismatch-box" role="status">
+          <div class="mismatch-head">Stories don't match</div>
+          ${mismatches
+            .map(
+              (m) => `
+                <div class="mismatch-item">
+                  <span class="mismatch-meta">${escapeHtml(m.time)} · ${escapeHtml(m.line_id)}</span>
+                  <span>${escapeHtml(m.message)}</span>
+                </div>
+              `
+            )
+            .join("")}
+        </div>
+      `
+      : "";
+
+    el.boardList.innerHTML =
+      mismatchHtml +
+      pins
+        .map(
+          (ln) => `
+            <div class="board-row">
+              <span class="log-time">${escapeHtml(ln.time)}</span>
+              <span class="board-svc">${escapeHtml(ln.container_name)}</span>
+              <span class="log-id">${escapeHtml(ln.line_id)}</span>
+              ${logMessage(ln.message, `${state.caseId}|board|${ln.line_id}`)}
+              <button type="button" class="pin-btn" data-unpin="${escapeHtml(ln.line_id)}">Remove</button>
+              ${explainBlock(ln.container_name, ln.line_id)}
+            </div>
+          `
+        )
+        .join("");
 
     const uniqueSuspects = new Set(pins.map((p) => p.container_name)).size;
     el.boardHint.textContent = `${pins.length} line${pins.length === 1 ? "" : "s"} pinned across ${uniqueSuspects} suspect${uniqueSuspects === 1 ? "" : "s"}.`;
@@ -364,6 +385,15 @@
             }
           </div>
         </div>
+
+        ${
+          w.share_card
+            ? `<div class="share-card">
+                <div class="share-text" id="shareCardText">${escapeHtml(w.share_card)}</div>
+                <button type="button" class="key-ghost share-copy" id="btnCopyShare">Copy result</button>
+              </div>`
+            : ""
+        }
 
         <div class="warrant-actions">
           <button type="button" class="key-ghost" id="btnReplayCase">Replay ${escapeHtml(c.label)}</button>
@@ -474,6 +504,7 @@
       state.caseData.history[state.activeSuspect].push(data.turn);
       state.caseData.questions_asked = data.questions_asked;
       state.caseData.pins = data.pins;
+      if (data.mismatches) state.caseData.mismatches = data.mismatches;
       el.questionInput.value = "";
     } catch (err) {
       state.error = err.message || "Could not reach suspect.";
@@ -491,6 +522,7 @@
         body: JSON.stringify({ line_id: lineId }),
       });
       state.caseData.pins = data.pins;
+      state.caseData.mismatches = data.mismatches || [];
       renderAll();
     } catch (err) {
       state.error = err.message || "Could not update pin.";
@@ -613,6 +645,38 @@
     }
     if (e.target.closest("#btnStampWarrant")) {
       submitWarrant();
+      return;
+    }
+    const copyBtn = e.target.closest("#btnCopyShare");
+    if (copyBtn) {
+      const text = state.caseData?.warrant?.share_card || "";
+      if (text) {
+        const done = () => {
+          copyBtn.textContent = "Copied";
+          setTimeout(() => {
+            if (copyBtn.isConnected) copyBtn.textContent = "Copy result";
+          }, 1800);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(done).catch(() => {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand("copy");
+            ta.remove();
+            done();
+          });
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+          done();
+        }
+      }
       return;
     }
     if (e.target.closest("#btnReplayCase")) {

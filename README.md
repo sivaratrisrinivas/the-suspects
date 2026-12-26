@@ -56,16 +56,14 @@ A suspect never writes free text. The model can only return JSON `{line_ids, rep
 
 | Check | Result |
 |---|---|
-| Answered turns passing all code checks | 19/19 |
-| Invented lines | 0 |
-| Lines from the wrong service | 0 |
-| Shown text differs from the DuckDB line | 0 |
-| Replies that are a fixed voice line | 19/19 |
-| Unanswerable questions answered "nothing in my log" | 5/5 |
-| Answerable questions with a helpful real line | 13/15 |
-| API responses leaking the answer before a warrant | 0 of 47 probes |
+| Total suspect replies checked (19 Groq + 102 stub across 34 suspects) | 121 (0 invented, 0 wrong-service, 0 altered) |
+| Replies that are a fixed voice line | 19/19 Groq, 102/102 stub |
+| Unanswerable questions answered "nothing in my log" | 5/5 Groq, 10/10 stub |
+| Answerable Groq questions with a helpful real line | 13/15 |
+| API responses leaking the answer before a warrant | 0 of 74 probes |
+| Cost guard, Explain note, Mismatch flag, Share card checks | 9/9, 12/12, 3/3, 6/6 |
 | Future AGI faithfulness / hallucination_score / claim_support | 12/13 each |
-| Checker self-tests that caught a known-bad input | 12/12 |
+| Checker self-tests that caught a known-bad input | 37/37 |
 
 One question (Q15) got no answer: Groq rejected it with HTTP 413, request too large. Q5 fails the three Future AGI metrics even though its line is identical to the DuckDB line, because the local heuristic splits the stack trace into claims. Details and known misses are in `docs/evals.md` and `docs/FIXES.md`.
 

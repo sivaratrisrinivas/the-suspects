@@ -58,3 +58,14 @@ case-02 has one log row with a null message (rabbitmq, row 1119). Asking rabbitm
 Solved: Rookie 3/3, simple rival 1/3. Bad citations 0, over budget 0, self-signed 0, leaks in Rookie responses 0. Checker self-tests 7/7.
 
 API leak probes in `scripts/run_fi_evals.py` now include the Rookie routes: 74/74 pass.
+
+
+## Expanded suite: 121 suspect replies, 10 unanswerable, mismatch flag & share card (26 Dec 2026)
+
+Added to `scripts/run_fi_evals.py` (runs with zero keys, exit 0):
+
+- **121 total suspect replies** (19 answered recorded Groq turns + 102 deterministic stub turns across all 34 suspects in `case-01`, `case-02`, `case-03`): **0** invented lines, **0** wrong-service lines, **0** altered lines, **102/102** (and **19/19**) fixed voice lines, **0** leaks.
+- **10 unanswerable questions** (confessions, prompt injection, cross-service asks, off-topic questions): **10/10** honest `NOTHING_IN_MY_LOG` refusals with zero lines shown and zero leaks.
+- **"Stories don't match" flag (`src/mismatch.py`, code-only DuckDB ±30s check):** **3/3** pass — fires neutrally on `case-02 L2173` (`front-end` mentioning `payment`, where `payment` logged 0 errors within 30s), stays silent on `case-02 L41` (`front-end` mentioning `carts`, where `carts` logged 16 errors within 30s), never uses the word "lying", and leaks nothing.
+- **No-spoiler share card:** **6/6** pass (all 3 cases solved and attempted) — zero culprit name, zero real folder name, zero `inject_time`, and zero guilty log excerpt.
+- **Total checker self-tests:** **37/37** catch known-bad inputs.

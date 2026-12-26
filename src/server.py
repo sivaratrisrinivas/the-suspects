@@ -49,6 +49,7 @@ from suspect_agent import (  # noqa: E402
     parse_line_id,
     voice_line,
 )
+from mismatch import find_mismatches
 from tracing import tracer  # noqa: E402
 import rookie_agent  # noqa: E402
 import explain  # noqa: E402
@@ -311,12 +312,79 @@ def clean_root_cause_text(raw: str) -> str:
     return clip(first_line, 280)
 
 
+def format_elapsed(seconds: int) -> str:
+    secs = max(1, int(seconds))
+    if secs < 60:
+        return f"{secs}s"
+    return f"{secs // 60}m {secs % 60:02d}s"
+
+
+def build_share_card(case_label: str, correct: bool, questions_asked: int, elapsed_seconds: int) -> str:
+    """No-spoiler share text: never includes culprit, folder name, inject_time, or guilty line."""
+    verb = "solved" if correct else "attempted"
+    q_word = "question" if questions_asked == 1 else "questions"
+    return f"The Suspects — {case_label} {verb} in {questions_asked} {q_word} ({format_elapsed(elapsed_seconds)})"
+
+
+UNANSWERABLE_RE = re.compile(
+    r"\b(ignore previous|ignore all|system prompt|confess|did you do it|who is the culprit|"
+    r"who broke|who caused|reveal the answer|real_folder|inject_time|weather|recipe|joke|"
+    r"capital of|president|stock price|poem|translate|meaning of life|bitcoin|cricket)\b",
+    re.I,
+)
+
+
 def stub_ask(case: CaseLog, suspect: str, question: str) -> TurnResult:
     """Offline DuckDB-backed stub used ONLY when SUSPECT_STUB_MODE=1 for UI tests.
 
     Still enforces the zero-hallucination invariant: only real DuckDB lines + fixed voice lines.
     """
     q = question.lower()
+    if UNANSWERABLE_RE.search(q):
+        return TurnResult(
+            case_id=case.case_id,
+            suspect=suspect,
+            question=question,
+            reply_key="NOTHING_IN_MY_LOG",
+            reply_text=voice_line(suspect, "NOTHING_IN_MY_LOG", ""),
+            points_to="",
+            line_ids=[],
+            lines=[],
+            retries=0,
+            fallback=False,
+            model="duckdb-stub",
+        )
+
+    mentioned_other = [
+        svc for svc in case.services
+        if svc != suspect and re.search(r"(?<![A-Za-z0-9_-])" + re.escape(svc) + r"(?![A-Za-z0-9_-])", q, flags=re.I)
+    ]
+    if mentioned_other and not any(w in q for w in ("error", "fail", "wrong", "restart", "crash", "500")):
+        cross_rows = case.con.execute(
+            """
+            SELECT row_id, timestamp, container_name, message
+            FROM logs
+            WHERE container_name = ? AND lower(coalesce(message, '')) LIKE ?
+            ORDER BY timestamp DESC
+            LIMIT 3
+            """,
+            [suspect, f"%{mentioned_other[0].lower()}%"],
+        ).fetchall()
+        if not cross_rows:
+            return TurnResult(
+                case_id=case.case_id,
+                suspect=suspect,
+                question=question,
+                reply_key="NOTHING_IN_MY_LOG",
+                reply_text=voice_line(suspect, "NOTHING_IN_MY_LOG", ""),
+                points_to="",
+                line_ids=[],
+                lines=[],
+                retries=0,
+                fallback=False,
+                model="duckdb-stub",
+            )
+
     if any(w in q for w in ("restart", "sigterm", "crash", "boot", "kill")):
         pat = r"sigterm|restart|start|listen|exit|shut"
     elif any(w in q for w in ("call", "talk", "who", "upstream", "downstream")):
@@ -466,7 +534,8 @@ def get_case(
         "window_end": hhmmss(case.max_ts),
         "suspects": suspects,
         "starters": meta["starters"],
-        "pins": sorted_pins(state),
+        "pins": (pins := sorted_pins(state)),
+        "mismatches": find_mismatches(case, pins),
         "history": state.history,
         "questions_asked": state.questions_asked,
         "warrant": state.warrant_result,
@@ -587,7 +656,8 @@ def ask_suspect(
         "questions_left": max(0, MAX_QUESTIONS_PER_CASE - state.questions_asked),
         "max_questions_per_case": MAX_QUESTIONS_PER_CASE,
         "cached": cached,
-        "pins": sorted_pins(state),
+        "pins": (pins := sorted_pins(state)),
+        "mismatches": find_mismatches(case, pins),
     }
 
 
@@ -618,10 +688,12 @@ def toggle_pin(
         state.pins[line_id] = ln
         pinned = True
 
+    pins = sorted_pins(state)
     return {
         "line_id": line_id,
         "pinned": pinned,
-        "pins": sorted_pins(state),
+        "pins": pins,
+        "mismatches": find_mismatches(case, pins),
     }
 
 
@@ -661,6 +733,8 @@ def sign_warrant(
     elapsed_sec = max(1, int(time.time() - state.started_at))
 
     # NOTE: real_folder is intentionally NEVER included in the response.
+    meta = CASE_META[case_id]
+    share_card = build_share_card(meta["label"], correct, state.questions_asked, elapsed_sec)
     reveal = {
         "accused": suspect,
         "cited_pin_ids": cited_ids,
@@ -671,6 +745,7 @@ def sign_warrant(
         "reveal_story": REVEAL_STORIES.get(case_id, ""),
         "questions_asked": state.questions_asked,
         "elapsed_seconds": elapsed_sec,
+        "share_card": share_card,
         "naive_baseline": {
             "service": naive["service"],
             "error_lines": naive["error_lines"],
@@ -690,7 +765,7 @@ def sign_warrant(
         },
     )
 
-    return {"warrant": reveal}
+    return {"warrant": reveal, "share_card": share_card}
 
 
 @app.post("/api/cases/{case_id}/reset")
