@@ -39,3 +39,11 @@ export FI_TRACES_URL=http://localhost:4318
 ```
 
 Create an experiment project named `the-suspects` to view `suspect.ask`, `note.explain`, `rookie.*`, and `eval.*` spans.
+
+## How it avoids hallucinating
+
+A suspect never writes free text. The model can only return JSON `{line_ids, reply_key, points_to}`. Code checks every `line_id` against DuckDB: it must exist, belong to that suspect's own `container_name`, and come from that suspect's tool call in the same turn. `reply_key` must be one of 5 hand-written replies, and `points_to` must be a real service named in a chosen line. If validation fails twice, the turn falls back to a safe fixed reply. Code then prints the real log lines straight from DuckDB, and the answer key stays hidden until a human signs a warrant.
+
+## The Rookie (rival AI detective)
+
+Open the **Rookie** tab to watch a rival AI detective read the same briefing, write a plan, question suspects through the same log-only engine, and stop within 10 questions with a proposed warrant. It cannot accuse alone. A human must sign. Stub-mode benchmark on the 3 cases: Rookie solved **3/3** vs **1/3** for a loudest-error baseline (`docs/rookie-eval.json`).
