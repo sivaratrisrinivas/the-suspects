@@ -4,11 +4,11 @@
 
 `src/tracing.py` wraps `fi-instrumentation-otel`. It records `suspect.ask`, `note.explain`, `rookie.*` and `eval.*` spans. Tracing stays off until `FI_API_KEY` and `FI_SECRET_KEY` are set. Self-hosted setup is in [details.md](details.md).
 
-The live site runs with tracing off (`/api/health` reports `"tracing_enabled": false`). The screenshots below come from a local run on 26 Dec 2026 that sent traces to a self-hosted Future AGI.
+The live site runs with tracing off (`/api/health` reports `"tracing_enabled": false`), because the hosted Future AGI account is waitlisted. The screenshots below come from a local run on 2 Jan 2027 with real Groq (`openai/gpt-oss-safeguard-20b`), sent to a self-hosted Future AGI.
 
 ![Future AGI traces table](images/future-agi-traces.png)
 
-The span detail below is from a stub-mode run (`model: duckdb-stub`), where suspects answer by keyword search.
+The span detail below is a `suspect.ask` from that run. It shows `model: openai/gpt-oss-safeguard-20b`, the cart answering from its own log.
 
 ![Future AGI suspect.ask span detail](images/future-agi-span-detail.png)
 
