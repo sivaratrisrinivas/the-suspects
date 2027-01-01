@@ -7,7 +7,7 @@ Built for Future AGI Hacks, problem statement 02: Engineering at enterprise scal
 ![The Suspects: Case 01, with the cart overflow line pinned to the Case Ledger](docs/images/hero.png)
 
 - **Play live:** https://the-suspects-srini5.vercel.app
-- **Demo video:** VIDEO_LINK_PLACEHOLDER
+- **Demo video:** [Watch the 2:24 demo](https://youtu.be/Hs4XlYlukhs)
 - **Problem:** New engineers learn to handle outages during real outages, when mistakes cost the most. Therefore this lets them practise on recorded failures where the answer is already known.
 
 ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white) ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white) ![DuckDB](https://img.shields.io/badge/DuckDB-FFF000?logo=duckdb&logoColor=black) ![Groq](https://img.shields.io/badge/Groq-gpt--oss--safeguard--20b-F55036) ![Future AGI](https://img.shields.io/badge/Future%20AGI-tracing%20%2B%20evals-6D28D9)
