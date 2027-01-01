@@ -43,6 +43,9 @@ def _bounded_output_tokens() -> int:
 
 
 MAX_OUTPUT_TOKENS = _bounded_output_tokens()
+# Per-call Groq timeout, and how many tries before the turn falls back to the safe reply.
+MODEL_TIMEOUT_SECONDS = float(os.environ.get("SUSPECT_MODEL_TIMEOUT", "").strip() or 20)
+MODEL_TRIES = 3
 
 DEFAULT_VOICE = {
     "HERE_IS_MY_LOG": "It's in my log. Read it yourself.",
@@ -230,7 +233,10 @@ class SuspectSession:
         self.client = OpenAI(
             base_url="https://api.groq.com/openai/v1",
             api_key=os.environ["GROQ_API_KEY"],
+            timeout=MODEL_TIMEOUT_SECONDS,
+            max_retries=0,
         )
+        self.model_errors: list[str] = []
 
     def _parse_bound(self, value: Any) -> int | None:
         if value is None or value == "":
@@ -488,20 +494,30 @@ Rules:
         if tools:
             kwargs["tools"] = self._tools_spec()
             kwargs["tool_choice"] = "auto"
-        last_err = None
-        for attempt in range(5):
+        last_err: Exception | None = None
+        for attempt in range(MODEL_TRIES):
             try:
                 return self.client.chat.completions.create(**kwargs)
             except Exception as exc:
                 last_err = exc
                 text = str(exc)
+                recovered = recover_json_tool_call(exc)
+                if recovered is not None:
+                    # Groq rejected the model's final JSON because it sent it as a
+                    # call to a tool named "JSON". The JSON itself is in the error,
+                    # so use it. Code still validates it like any other answer.
+                    self.model_errors.append("recovered tool_use_failed JSON")
+                    return _RecoveredResponse(recovered)
+                self.model_errors.append(text[:300])
                 # Daily quota will not recover inside one question.
-                if "requests per day" in text or "RPD" in text:
+                if "per day" in text or "RPD" in text or "TPD" in text:
                     break
-                if "tokens per minute" in text or "TPM" in text or "429" in text:
-                    time.sleep(8 * (attempt + 1))
+                if attempt == MODEL_TRIES - 1:
+                    break
+                if "429" in text or "rate_limit" in text:
+                    time.sleep(retry_wait_seconds(text))
                 else:
-                    time.sleep(1.6 * (attempt + 1))
+                    time.sleep(0.8)
         raise RuntimeError(f"model call failed: {last_err}")
 
     def _run_model(
@@ -609,27 +625,35 @@ Rules:
         returned: set[str] = set()
         windows: list[ToolWindow] = []
         retries = 0
+        self.model_errors = []
 
         for attempt in range(2):
-            correction = None if attempt == 0 else (errors[-1] if errors else "invalid JSON")
-            if attempt == 1:
-                retries = 1
-            parsed, ret, wins, tlog = self._run_model(question, correction)
-            returned.update(ret)
-            windows.extend(wins)
-            tool_log.extend(tlog)
-            ok, err, cleaned = self._validate(parsed, returned, windows)
-            if ok:
-                return self._render(
-                    question,
-                    cleaned,
-                    retries=retries,
-                    fallback=False,
-                    errors=errors,
-                    tool_log=tool_log,
-                    raw=parsed,
-                )
-            errors.append(err)
+            try:
+                correction = None if attempt == 0 else (errors[-1] if errors else "invalid JSON")
+                if attempt == 1:
+                    retries = 1
+                parsed, ret, wins, tlog = self._run_model(question, correction)
+                returned.update(ret)
+                windows.extend(wins)
+                tool_log.extend(tlog)
+                ok, err, cleaned = self._validate(parsed, returned, windows)
+                if ok:
+                    return self._render(
+                        question,
+                        cleaned,
+                        retries=retries,
+                        fallback=False,
+                        errors=errors,
+                        tool_log=tool_log,
+                        raw=parsed,
+                    )
+                errors.append(err)
+
+            except Exception as exc:
+                # The model could not be reached or kept failing. Never 502 the player:
+                # answer with the safe fixed reply and no lines.
+                errors.append(f"model unavailable: {str(exc)[:200]}")
+                break
 
         fallback = {
             "line_ids": [],
@@ -762,6 +786,68 @@ Rules:
             model=self.model,
             raw_model_json=raw,
         )
+
+
+class _RecoveredMessage:
+    def __init__(self, content: str) -> None:
+        self.content = content
+        self.tool_calls = None
+
+
+class _RecoveredChoice:
+    def __init__(self, content: str) -> None:
+        self.message = _RecoveredMessage(content)
+
+
+class _RecoveredResponse:
+    """Looks like a chat completion whose message holds the recovered JSON."""
+
+    def __init__(self, content: str) -> None:
+        self.choices = [_RecoveredChoice(content)]
+
+
+def retry_wait_seconds(text: str) -> float:
+    """Wait as long as Groq asks, capped at 12 s, before trying again."""
+    m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", text)
+    if not m:
+        return 4.0
+    mins = float(m.group(1) or 0)
+    secs = float(m.group(2))
+    return max(1.0, min(12.0, mins * 60 + secs + 0.5))
+
+
+def recover_json_tool_call(exc: Exception) -> str | None:
+    """If Groq's tool_use_failed error carries the final answer JSON, return it as text.
+
+    Only accepts a failed call to a tool named "JSON" (or no name) whose arguments
+    are an object with reply_key. Real tool calls that failed to parse return None.
+    """
+    body = getattr(exc, "body", None)
+    err = body.get("error", body) if isinstance(body, dict) else None
+    if not isinstance(err, dict) or err.get("code") != "tool_use_failed":
+        return None
+    failed = err.get("failed_generation")
+    if not isinstance(failed, str):
+        return None
+    try:
+        data = json.loads(failed)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if "name" in data and "arguments" in data:
+        if str(data.get("name", "")).strip().lower() != "json":
+            return None
+        args = data["arguments"]
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                return None
+        data = args
+    if not isinstance(data, dict) or "reply_key" not in data:
+        return None
+    return json.dumps(data)
 
 
 def extract_json(text: str) -> Any:

@@ -152,6 +152,29 @@ def normalize_question(question: str) -> str:
     return q.strip(" ?.!,:;")
 
 
+def is_model_unavailable(result: Any) -> bool:
+    return any(str(e).startswith("model unavailable:") for e in (getattr(result, "validation_errors", None) or []))
+
+
+def safe_unavailable_turn(case: CaseLog, suspect: str, question: str) -> TurnResult:
+    """The safe fixed reply, used only if a model failure escapes the suspect agent."""
+    from suspect_agent import voice_line
+
+    return TurnResult(
+        case_id=case.case_id,
+        suspect=suspect,
+        question=question,
+        reply_key="NOTHING_IN_MY_LOG",
+        reply_text=voice_line(suspect, "NOTHING_IN_MY_LOG", ""),
+        points_to="",
+        line_ids=[],
+        lines=[],
+        retries=0,
+        fallback=True,
+        validation_errors=["model unavailable: escaped suspect agent"],
+    )
+
+
 def answer_cache_key(case_id: str, suspect: str, question: str) -> tuple[str, str, str, str]:
     mode = "stub" if STUB_MODE else f"live:{WEB_MODEL}"
     return (case_id, suspect, normalize_question(question), mode)
@@ -604,17 +627,12 @@ def ask_suspect(
             try:
                 result = state.sessions[suspect].ask(question)
             except Exception as exc:
-                msg = str(exc)
-                if "429" in msg or "rate" in msg.lower() or "quota" in msg.lower():
-                    raise HTTPException(
-                        status_code=503,
-                        detail="Model rate limit hit. Wait a moment and ask again.",
-                    ) from exc
-                raise HTTPException(
-                    status_code=502,
-                    detail="Could not reach the suspect model right now.",
-                ) from exc
-            store_answer(key, result)
+                # SuspectSession.ask already falls back to the safe fixed reply when
+                # the model fails. If anything still escapes, do the same here
+                # instead of returning a 502 or 503.
+                result = safe_unavailable_turn(get_case_log(case_id), suspect, question)
+            if not is_model_unavailable(result):
+                store_answer(key, result)
 
         span.attributes["cached"] = cached
         span.attributes["reply_key"] = result.reply_key
@@ -821,7 +839,8 @@ def _rookie_ask(case: CaseLog, state: CasePlayerState) -> Any:
                 if suspect not in state.rookie_sessions:
                     state.rookie_sessions[suspect] = SuspectSession(case, suspect, model=WEB_MODEL)
                 result = state.rookie_sessions[suspect].ask(question)
-            store_answer(key, result)
+            if not is_model_unavailable(result):
+                store_answer(key, result)
             return result
 
     return ask
